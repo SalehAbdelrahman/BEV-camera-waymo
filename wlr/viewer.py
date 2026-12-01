@@ -1,0 +1,195 @@
+"""Browser viewer: replays a segment and shows the car moving through the scene.
+
+    python -m wlr.viewer --segment data/<segment>      # then open http://localhost:8080
+
+Layers: camera frusta with live images, ego car, driven path, labelled boxes (moving = red),
+lidar (debug only; coloured from the images). Milestone 3 adds the reconstruction layer.
+"""
+import argparse
+import time
+
+import numpy as np
+import viser
+import viser.transforms as vtf
+
+from . import CAMERAS
+from .dataset import SegmentDataset
+from .geometry import box_corners, transform
+from .player import SegmentPlayer
+from .render import VIEWS, view_points
+
+BOX_EDGES = np.array([(0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4),
+                      (0, 4), (1, 5), (2, 6), (3, 7)])
+EGO_BOX = [1.4, 0.0, 0.85, 4.9, 2.1, 1.7, 0.0]  # Waymo Pacifica, vehicle frame (origin: rear axle, ground)
+CAM_COLORS = {"FRONT": (230, 60, 60), "FRONT_LEFT": (240, 160, 40), "FRONT_RIGHT": (240, 160, 40),
+              "SIDE_LEFT": (60, 120, 230), "SIDE_RIGHT": (60, 120, 230)}
+
+
+def wxyz(R: np.ndarray) -> np.ndarray:
+    return vtf.SO3.from_matrix(R).wxyz
+
+
+def box_segments(boxes, T: np.ndarray) -> np.ndarray:
+    """Boxes in vehicle frame -> [M*12, 2, 3] world line segments."""
+    if not boxes:
+        return np.zeros((0, 2, 3))
+    segs = [transform(T, box_corners(b))[BOX_EDGES] for b in boxes]
+    return np.concatenate(segs)
+
+
+class Viewer:
+    def __init__(self, ds: SegmentDataset, port: int = 8080, thumb_width: int = 320):
+        self.ds = ds
+        self.player = SegmentPlayer(ds)
+        self.thumb_w = thumb_width
+        self.server = viser.ViserServer(port=port)
+        self.server.scene.set_up_direction("+z")
+        self.server.scene.add_grid("/ground", width=400, height=400, cell_size=5, section_size=25,
+                                   position=(0, 0, -0.05))
+        self._dirty = True
+        self._last_tick = time.perf_counter()
+        self._fps = 0.0
+        self._build_gui()
+
+        # Full driven path, drawn once.
+        path = ds.T_vehicle_to_world[:, :3, 3] + [0, 0, 0.05]
+        self.server.scene.add_line_segments("/path", np.stack([path[:-1], path[1:]], 1),
+                                            colors=(120, 120, 120), thickness=0.15)
+
+    # ---- GUI -------------------------------------------------------------------------
+    def _build_gui(self):
+        gui = self.server.gui
+        n = len(self.ds)
+        with gui.add_folder("Playback"):
+            self.btn_play = gui.add_button("Play / Pause", icon=viser.Icon.PLAYER_PLAY)
+            self.sl_frame = gui.add_slider("Frame", 0, n - 1, 1, 0)
+            self.dd_rate = gui.add_dropdown("Speed", ("0.25x", "0.5x", "1x", "2x", "max"), initial_value="1x")
+            self.cb_loop = gui.add_checkbox("Loop", True)
+        with gui.add_folder("Camera"):
+            self.dd_view = gui.add_dropdown("Follow", (*VIEWS.keys(), "free"), initial_value="chase")
+        with gui.add_folder("Layers"):
+            self.cb_frusta = gui.add_checkbox("Camera frusta + images", True)
+            self.cb_lidar = gui.add_checkbox("Lidar (debug)", True)
+            self.cb_boxes = gui.add_checkbox("Labelled boxes", True)
+            self.cb_trail = gui.add_checkbox("Keep lidar trail", False)
+        self.md = gui.add_markdown("")
+
+        @self.btn_play.on_click
+        def _(_):
+            self.player.playing = not self.player.playing
+
+        @self.sl_frame.on_update
+        def _(_):
+            if self.sl_frame.value != self.player.index:
+                self.player.seek(self.sl_frame.value)
+                self._dirty = True
+
+        @self.dd_rate.on_update
+        def _(_):
+            r = self.dd_rate.value
+            self.player.rate = -1 if r == "max" else float(r[:-1])
+
+        @self.cb_loop.on_update
+        def _(_):
+            self.player.loop = self.cb_loop.value
+
+        for cb in (self.cb_frusta, self.cb_lidar, self.cb_boxes, self.cb_trail, self.dd_view):
+            cb.on_update(lambda _: setattr(self, "_dirty", True))
+
+    # ---- scene -----------------------------------------------------------------------
+    def _update_scene(self):
+        scene = self.server.scene
+        f = self.player.frame()
+        T = f.T_vehicle_to_world
+
+        for c in CAMERAS:
+            cv = f.cams[c]
+            h, w = cv.hw
+            fov_y = 2 * np.arctan(0.5 * h / cv.K[1, 1])
+            thumb = cv.image[:: max(1, w // self.thumb_w), :: max(1, w // self.thumb_w)]
+            scene.add_camera_frustum(
+                f"/ego/cams/{c}", fov=fov_y, aspect=w / h, scale=1.2, color=CAM_COLORS[c],
+                image=thumb if self.cb_frusta.value else None, format="jpeg", jpeg_quality=70,
+                wxyz=wxyz(cv.T_cam_to_world[:3, :3]), position=cv.T_cam_to_world[:3, 3],
+                visible=self.cb_frusta.value)
+
+        ego = box_segments([EGO_BOX], T)
+        scene.add_line_segments("/ego/body", ego, colors=(255, 255, 255), thickness=0.08)
+
+        if self.cb_boxes.value:
+            moving = [b["box"] for b in f.boxes if np.hypot(*b["speed"]) >= 0.5]
+            static = [b["box"] for b in f.boxes if np.hypot(*b["speed"]) < 0.5]
+            scene.add_line_segments("/boxes/moving", box_segments(moving, T), colors=(255, 40, 40),
+                                    thickness=0.06)
+            scene.add_line_segments("/boxes/static", box_segments(static, T), colors=(170, 170, 170),
+                                    thickness=0.04)
+        else:
+            scene.remove_by_name("/boxes/moving")
+            scene.remove_by_name("/boxes/static")
+
+        if self.cb_lidar.value:
+            pts, rgb = self.ds.lidar_world(f, max_points=60000, seed=f.index)
+            name = f"/lidar/trail/{f.index:03d}" if self.cb_trail.value else "/lidar/current"
+            scene.add_point_cloud(name, pts.astype(np.float32), rgb, point_size=0.12)
+            if not self.cb_trail.value:
+                scene.remove_by_name("/lidar/trail")
+        else:
+            scene.remove_by_name("/lidar")
+
+        self._follow(T)
+        if self.sl_frame.value != f.index:
+            self.sl_frame.value = f.index
+        speed = np.linalg.norm(self.ds.T_vehicle_to_world[min(f.index + 1, len(self.ds) - 1), :3, 3]
+                               - T[:3, 3]) / 0.1
+        self.md.content = (f"**frame** {f.index}/{len(self.ds) - 1} &nbsp; "
+                           f"**t** {(f.timestamp_us - self.ds.timestamps_us[0]) / 1e6:5.1f} s  \n"
+                           f"**ego speed** {speed:4.1f} m/s &nbsp; **viewer** {self._fps:4.1f} Hz  \n"
+                           f"**objects** {len(f.boxes)}")
+
+    def _follow(self, T: np.ndarray):
+        view = self.dd_view.value
+        if view == "free":
+            return
+        eye, target = view_points(T, view)
+        for client in self.server.get_clients().values():
+            with client.atomic():
+                client.camera.up_direction = (0.0, 0.0, 1.0)
+                client.camera.position = eye
+                client.camera.look_at = target
+
+    # ---- main loop -------------------------------------------------------------------
+    def run(self, max_seconds: float | None = None, autoplay: bool = False):
+        self.player.playing = autoplay
+        t_end = None if max_seconds is None else time.perf_counter() + max_seconds
+        try:
+            while t_end is None or time.perf_counter() < t_end:
+                if self.player.tick() or self._dirty:
+                    t0 = time.perf_counter()
+                    self._update_scene()
+                    self._dirty = False
+                    dt = t0 - self._last_tick
+                    self._last_tick = t0
+                    self._fps = 0.8 * self._fps + 0.2 / max(dt, 1e-3)
+                time.sleep(0.005)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            self.player.close()
+            self.server.stop()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--segment", default="data/10526338824408452410_5714_660_5734_660")
+    ap.add_argument("--downscale", type=int, default=2)
+    ap.add_argument("--port", type=int, default=8080)
+    ap.add_argument("--autoplay", action="store_true")
+    ap.add_argument("--max-seconds", type=float, default=None, help="exit after N s (smoke tests)")
+    a = ap.parse_args()
+    v = Viewer(SegmentDataset(a.segment, downscale=a.downscale), port=a.port)
+    print(f"viewer at http://localhost:{a.port}")
+    v.run(a.max_seconds, autoplay=a.autoplay)
+
+
+if __name__ == "__main__":
+    main()

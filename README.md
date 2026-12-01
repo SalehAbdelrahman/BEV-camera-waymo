@@ -19,8 +19,8 @@ Lidar is used **only for evaluation**.
 | Milestone | State |
 |---|---|
 | 1. Extractor + calibration check | done |
-| 2. Segment player + viser viewer | next |
-| 3. Live mono-depth → Gaussians | |
+| 2. Segment player + viser viewer | done |
+| 3. Live mono-depth → Gaussians | next |
 | 4. Motion-stereo baseline | |
 | 5. Offline per-scene 3DGS | |
 | 6. Evaluation (depth vs lidar, PSNR, Hz) | |
@@ -68,6 +68,38 @@ python scripts/check_projection.py   # -> out/projection_check.jpg + reprojectio
 
 `wlr.dataset.SegmentDataset` decodes images lazily with JPEG DCT downscaling (1/2, 1/4 or 1/8), then undistorts them. The `K` it returns is a plain pinhole matrix for that size. Camera poses use each image's own capture-time vehicle pose.
 
+## Replay and view
+
+The segment is replayed as a live sensor stream. `wlr.player.SegmentPlayer`:
+- runs a 10 Hz clock with play/pause, seek, speed and loop
+- decodes upcoming frames in a background thread
+- drops frames when the consumer falls behind, the way a live feed would
+
+```bash
+python -m wlr.viewer                  # open http://localhost:8080 (WSL forwards localhost to Windows)
+python scripts/render_chase.py --realtime   # headless: out/chase.mp4 + out/chase_sheet.jpg
+```
+
+**Viewer** controls:
+- play/pause, frame slider, speed (0.25x–max), loop
+- follow camera: `chase`, `low chase`, `top-down` or `free`
+- layers:
+  - camera frusta with the live images
+  - ego car and driven path
+  - labelled boxes (moving ones red)
+  - lidar coloured from the images (debug only), optionally kept as a trail
+
+**Measured on the RTX 3060:**
+
+| | Time |
+|---|---|
+| Viewer scene update, lidar on | 55 ms (16 ms without), inside the 100 ms frame budget |
+| `render_chase` (rolling window of 10 lidar frames rendered with gsplat) | ~59 ms per frame |
+
+`render_chase` in real-time mode played the 19.9 s segment in 20.8 s and showed 181 of 199 frames.
+
+**Blind spot:** the area behind and beside the car stays empty, because the five cameras cover only ~230°, all facing forward. The chase view sits in that gap, and the camera-only reconstruction will have it too.
+
 ## Notes from the Waymo tooling
 
 - The camera-only tutorial ([tutorial_camera_only.ipynb](../tutorial_camera_only.ipynb)) is about **3D detection**: camera-synced boxes, projected 2D boxes and LET-mAP metrics. It has no depth, reconstruction or rendering code.
@@ -80,6 +112,7 @@ python scripts/check_projection.py   # -> out/projection_check.jpg + reprojectio
   - Far points (>40 m): our pinhole + distortion model matches Waymo's projection within **1.6–2.9 px**.
   - Close range: errors up to ~20 px. This is rolling shutter, and it's largest on the side cameras, which see sideways motion.
   - Effect on reconstruction: side-camera points may be misplaced by ~0.2–0.3 m until per-row pose interpolation is added.
+- **gsplat 1.5.3 bug:** `rasterization(..., backgrounds=...)` fails a shape assertion in its default packed mode. `wlr.render.render` composites the background from the returned alpha instead.
 
 ## Tests
 

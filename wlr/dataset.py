@@ -100,6 +100,32 @@ class SegmentDataset:
         ok = (uv[:, 0] >= 0) & (uv[:, 0] < w) & (uv[:, 1] >= 0) & (uv[:, 1] < h)
         return uv[ok], uvd[ok, 2]
 
+    def lidar_world(self, f: Frame, max_points: int | None = None, seed: int = 0):
+        """Lidar points seen by the cameras, in world frame, coloured from the images.
+        Debug/eval only. Returns (pts [N,3], rgb [N,3] uint8)."""
+        pts, rgb = [], []
+        for c, cv in f.cams.items():
+            uv, d = self.lidar_depth(f.index, c)
+            if not len(d):
+                continue
+            K = cv.K
+            x = (uv[:, 0] - K[0, 2]) / K[0, 0] * d
+            y = (uv[:, 1] - K[1, 2]) / K[1, 1] * d
+            p = np.stack([x, y, d], -1)
+            T = cv.T_cam_to_world
+            pts.append(p @ T[:3, :3].T + T[:3, 3])
+            if cv.image is not None:
+                rgb.append(cv.image[uv[:, 1].astype(int), uv[:, 0].astype(int)])
+            else:
+                rgb.append(np.full((len(d), 3), 200, np.uint8))
+        if not pts:
+            return np.zeros((0, 3)), np.zeros((0, 3), np.uint8)
+        pts, rgb = np.concatenate(pts), np.concatenate(rgb)
+        if max_points and len(pts) > max_points:
+            idx = np.random.default_rng(seed).choice(len(pts), max_points, replace=False)
+            pts, rgb = pts[idx], rgb[idx]
+        return pts, rgb
+
     def dynamic_boxes(self, i: int, min_speed: float = 0.5):
         """Lidar-synced boxes (vehicle frame) of objects moving faster than min_speed m/s."""
         return [b["box"] for b in self.boxes[i] if np.hypot(*b["speed"]) >= min_speed]
