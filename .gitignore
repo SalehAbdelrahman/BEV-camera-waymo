@@ -1,0 +1,9 @@
+.venv/
+data/
+runs/
+out/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.ckpt
+*.pt
