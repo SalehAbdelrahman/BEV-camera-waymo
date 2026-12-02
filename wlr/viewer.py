@@ -142,8 +142,7 @@ class Viewer:
         f = self.player.frame()
         T = f.T_vehicle_to_world
 
-        for c in CAMERAS:
-            cv = f.cams[c]
+        for c, cv in f.cams.items():
             h, w = cv.hw
             fov_y = 2 * np.arctan(0.5 * h / cv.K[1, 1])
             thumb = cv.image[:: max(1, w // self.thumb_w), :: max(1, w // self.thumb_w)]
@@ -271,12 +270,13 @@ class Viewer:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--segment", default="data/10526338824408452410_5714_660_5734_660")
+    ap.add_argument("--cameras", nargs="+", default=list(CAMERAS), choices=CAMERAS)
     ap.add_argument("--downscale", type=int, default=2)
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--autoplay", action="store_true")
     ap.add_argument("--max-seconds", type=float, default=None, help="exit after N s (smoke tests)")
     a = ap.parse_args()
-    v = Viewer(SegmentDataset(a.segment, downscale=a.downscale), port=a.port)
+    v = Viewer(SegmentDataset(a.segment, downscale=a.downscale, cameras=a.cameras), port=a.port)
     print(f"viewer at http://localhost:{a.port}")
     v.run(a.max_seconds, autoplay=a.autoplay)
 

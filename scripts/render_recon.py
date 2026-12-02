@@ -4,6 +4,7 @@
       -> out/recon_<source>_<view>.mp4 per source
          out/recon_compare_<view>.mp4 side by side (+ _sheet.jpg)
          out/recon_timing.md
+    python scripts/render_recon.py --cameras FRONT FRONT_LEFT FRONT_RIGHT   # front 3 only (tag _front3)
 
 Every frame is processed (no drops) so the sources are comparable; the timing table says how
 fast each would run live.
@@ -15,6 +16,7 @@ import cv2
 import numpy as np
 import torch
 
+from wlr import CAMERAS
 from wlr.dataset import SegmentDataset
 from wlr.gaussians import SplatStyle
 from wlr.recon import Reconstructor, make_source
@@ -30,6 +32,7 @@ def label(img, text):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--segment", default="data/10526338824408452410_5714_660_5734_660")
+    ap.add_argument("--cameras", nargs="+", default=list(CAMERAS), choices=CAMERAS)
     ap.add_argument("--sources", nargs="+", default=["lidar", "dav2-small", "metric3d-vit-s-fast"])
     ap.add_argument("--view", default="chase")
     ap.add_argument("--size", default="640x360")
@@ -41,8 +44,12 @@ def main():
     a = ap.parse_args()
     W, H = map(int, a.size.split("x"))
     K = intrinsics(W, H, 60)
-    ds = SegmentDataset(a.segment, downscale=2)
+    ds = SegmentDataset(a.segment, downscale=2, cameras=a.cameras)
     seg_tag = os.path.basename(a.segment).split("_")[0][:6]
+    if set(a.cameras) == {"FRONT", "FRONT_LEFT", "FRONT_RIGHT"}:
+        seg_tag += "_front3"
+    elif set(a.cameras) != set(CAMERAS):
+        seg_tag += "_" + "-".join(c.lower() for c in a.cameras)
     view_tag = a.view.replace(" ", "-")
 
     recs = {s: Reconstructor(make_source(s, ds), SplatStyle(), window=a.window, max_range=a.max_range,
