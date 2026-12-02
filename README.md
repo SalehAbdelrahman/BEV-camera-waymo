@@ -112,6 +112,7 @@ python scripts/render_chase.py --realtime   # headless: out/chase.mp4 + out/chas
   - Far points (>40 m): our pinhole + distortion model matches Waymo's projection within **1.6–2.9 px**.
   - Close range: errors up to ~20 px. This is rolling shutter, and it's largest on the side cameras, which see sideways motion.
   - Effect on reconstruction: side-camera points may be misplaced by ~0.2–0.3 m until per-row pose interpolation is added.
+- **Player busy-spin (fixed):** at the end of a non-looping segment the prefetch thread used to spin without waiting, starving the render loop. Real-time runs took 23 s for a 20 s segment until this was fixed.
 - **gsplat 1.5.3 bug:** `rasterization(..., backgrounds=...)` fails a shape assertion in its default packed mode. `wlr.render.render` composites the background from the returned alpha instead.
 
 ## Tests

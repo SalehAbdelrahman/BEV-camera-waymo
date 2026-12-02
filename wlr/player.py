@@ -94,7 +94,7 @@ class SegmentPlayer:
                 j = base + k
                 if j >= len(self.ds):
                     if not self.loop:
-                        break
+                        break  # end of segment: nothing more to fetch
                     j %= len(self.ds)
                 with self._lock:
                     have = j in self._cache
@@ -102,7 +102,10 @@ class SegmentPlayer:
                     self._put(j, self.ds.frame(j))
                 if self._index != base:
                     break  # playhead moved; restart from the new position
-            else:
+            if self._index == base:
+                # Nothing left to do until the playhead moves. Always wait here: without it the
+                # thread busy-spins at the end of a non-looping segment and starves the consumer
+                # of the GIL.
                 self._wake.wait(0.05)
                 self._wake.clear()
 
