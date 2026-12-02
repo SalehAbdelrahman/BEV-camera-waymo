@@ -20,8 +20,8 @@ Lidar is used **only for evaluation**.
 |---|---|
 | 1. Extractor + calibration check | done |
 | 2. Segment player + viser viewer | done |
-| 3. Live mono-depth → Gaussians | depth model chosen (benchmark below); live reconstructor next |
-| 4. Motion-stereo baseline | |
+| 3. Live mono-depth → Gaussians | done (dav2-small and metric3d-vit-s-fast, pluggable) |
+| 4. Motion-stereo baseline | next |
 | 5. Offline per-scene 3DGS | |
 | 6. Evaluation (depth vs lidar, PSNR, Hz) | |
 
@@ -220,6 +220,69 @@ The calibration lives in [wlr/metric3d_calib.json](wlr/metric3d_calib.json), alo
 - Metric3D needs `mmengine` and `timm`.
 - [wlr/_shims/mmcv](wlr/_shims/mmcv) stands in for the one `mmcv` import Metric3D only uses for environment logging; real mmcv needs a CUDA compiler.
 - Metric3D weights come from the torch hub cache that the `CV` project already populated.
+
+## Live camera-only reconstruction (milestone 3)
+
+Each frame goes through:
+```
+5 camera images ─► depth model (pluggable) ─► sky mask + edge filter + 70 m cut ─► surfels (gaussians_from_depth)
+             └─► moving-object mask ─► rolling window (10 frames, 60 m radius) ─► gsplat render (chase cam / viewer)
+```
+
+| Source (`make_source`) | Type | |
+|---|---|---|
+| `metric3d-vit-s-fast` | Camera-only, default | |
+| `dav2-small` | Camera-only | |
+| `metric3d-vit-s` | Camera-only | Native resolution, slower |
+| `lidar` | Reference | Not camera-only |
+
+All sources share the surfel builder, window and renderer ([wlr/recon.py](wlr/recon.py)).
+
+```bash
+python scripts/render_recon.py                                   # lidar | dav2-small | metric3d side by side
+python scripts/render_recon.py --segment data/10017090168044687777_6380_000_6400_000
+python -m wlr.viewer                                             # Reconstruction panel -> Depth source
+```
+
+**In the viewer,** the window is rendered on the server with gsplat from each browser's own camera. It is sent as the scene background *with depth*, so frusta and boxes occlude correctly, and orbiting while paused re-renders. A client render takes about 17 ms at 960 px wide.
+
+**Timing per frame (RTX 3060, WSL2),** with every frame processed:
+
+Segment A (`10526338824408452410`):
+
+| source | camera-only | depth ms | build ms | render ms | total ms | live Hz | Gaussians in window |
+|---|---|---|---|---|---|---|---|
+| lidar | no | 37 | 16 | 8.5 | 62 | 16.2 | 1.05 M |
+| dav2-small | yes | 150 | 20 | 8.9 | 178 | 5.6 | 1.33 M |
+| metric3d-vit-s-fast | yes | 311 | 19 | 9.0 | 340 | 2.9 | 1.39 M |
+
+Held-out segment B (`10017090168044687777`):
+
+| source | camera-only | depth ms | build ms | render ms | total ms | live Hz | Gaussians in window |
+|---|---|---|---|---|---|---|---|
+| lidar | no | 38 | 15 | 11.3 | 63 | 15.8 | 1.06 M |
+| dav2-small | yes | 149 | 18 | 12.3 | 179 | 5.6 | 1.51 M |
+| metric3d-vit-s-fast | yes | 310 | 18 | 11.8 | 340 | 2.9 | 1.52 M |
+
+"depth ms" includes the sky mask (~30 ms).
+
+**What fixed the first camera-only renders:**
+
+- **Sky mask** ([wlr/sky.py](wlr/sky.py)): SegFormer-B0 trained on ADE20K, all 5 cameras in one batch at 256×448, about 30 ms. Depth Anything V2 puts the sky at 24–64 m, *closer* than real distant structure (34–76 m), so no depth cutoff can remove it.
+- **Edge filter** (`edge_mask`): drops pixels whose 5×5 neighbourhood spans a depth ratio above 1.2. These are the soft depth ramps networks predict across object outlines, and they rendered as spray along camera rays around trees. Sloping ground stays under the threshold out to ~100 m at f ≈ 1030 px.
+- **Pixel-centre fix:** `gaussians_from_depth` used to place stride-subsampled samples half a stride off, up to 1.5 px at stride 4.
+
+**Things that didn't work:**
+
+- **Padding the side cameras** to the front size so Depth Anything V2 runs one batch saved ~25 ms but nearly doubled their AbsRel (0.19 → 0.34).
+- **Upsampling all 150 SegFormer classes** to full resolution cost ~80 ms. Deciding sky at low resolution first fixed it.
+
+**Limitations:**
+
+- **Moving objects** are masked out of the window using **Waymo's ground-truth boxes**, a stand-in for a detector. It can be turned off with `--no-dynamic-mask` or in the viewer.
+- **Trees fan out and some façades lean,** worse on segment B. Each frame's depth of the same object differs a little, and the 10-frame window keeps every copy. Fixing it needs consistency checks or fusion across frames, not better single-frame depth.
+- **Overcast sky** on segment B is sometimes missed by the sky mask, leaving white sheets with dav2-small.
+- **Earlier renders kept for comparison:** `out/recon_*_105263_*_v1.*` were made before the faster sky mask; they look the same. The very first render, before the sky and edge fixes, was overwritten.
 
 ## Notes from the Waymo tooling
 

@@ -40,8 +40,9 @@ def intrinsics(width: int, height: int, fov_y_deg: float = 60.0) -> np.ndarray:
 
 @torch.no_grad()
 def render(g: dict, T_cam_to_world: np.ndarray, K: np.ndarray, width: int, height: int,
-           background=(0.53, 0.70, 0.90), antialiased: bool = True) -> np.ndarray:
-    """Rasterise Gaussians with gsplat. Returns HxWx3 uint8.
+           background=(0.53, 0.70, 0.90), antialiased: bool = True, return_depth: bool = False):
+    """Rasterise Gaussians with gsplat. Returns HxWx3 uint8, or (image, depth, alpha) with
+    return_depth (expected z-depth in metres, float32 HxW; alpha HxW).
 
     antialiased=True uses gsplat's Mip-Splatting-style opacity compensation, so splats that
     shrink below a pixel fade instead of flickering (the main source of distant 'sparkle')."""
@@ -53,8 +54,12 @@ def render(g: dict, T_cam_to_world: np.ndarray, K: np.ndarray, width: int, heigh
     bg = torch.tensor(background, dtype=torch.float32, device=dev)
     # Composite the background ourselves: gsplat 1.5.3 asserts the wrong `backgrounds` shape in
     # its default packed mode.
-    img, alpha, _ = rasterization(g["means"], g["quats"], g["scales"], g["opacities"], g["colors"],
+    out, alpha, _ = rasterization(g["means"], g["quats"], g["scales"], g["opacities"], g["colors"],
                                   viewmat, Kt, width, height, far_plane=500.0,
-                                  rasterize_mode="antialiased" if antialiased else "classic")
-    img = img[0] + (1 - alpha[0]) * bg
-    return (img.clamp(0, 1) * 255).byte().cpu().numpy()
+                                  rasterize_mode="antialiased" if antialiased else "classic",
+                                  render_mode="RGB+ED" if return_depth else "RGB")
+    img = out[0, ..., :3] + (1 - alpha[0]) * bg
+    img = (img.clamp(0, 1) * 255).byte().cpu().numpy()
+    if not return_depth:
+        return img
+    return img, out[0, ..., 3].float().cpu().numpy(), alpha[0, ..., 0].float().cpu().numpy()

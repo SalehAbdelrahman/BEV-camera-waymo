@@ -6,6 +6,7 @@ Layers: camera frusta with live images, ego car, driven path, labelled boxes (mo
 lidar (debug only; coloured from the images). Milestone 3 adds the reconstruction layer.
 """
 import argparse
+import threading
 import time
 
 import numpy as np
@@ -18,7 +19,10 @@ from .densify import lidar_frame_gaussians
 from .gaussians import SplatStyle, covariances
 from .geometry import box_corners, transform
 from .player import SegmentPlayer
-from .render import VIEWS, view_points
+from .recon import Reconstructor, make_source
+from .render import VIEWS, render, view_points
+
+RECON_SOURCES = ("off", "metric3d-vit-s-fast", "dav2-small", "metric3d-vit-s", "lidar")
 
 BOX_EDGES = np.array([(0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4),
                       (0, 4), (1, 5), (2, 6), (3, 7)])
@@ -51,7 +55,20 @@ class Viewer:
         self._dirty = True
         self._last_tick = time.perf_counter()
         self._fps = 0.0
+        self._recs = {}                    # source name -> Reconstructor (lazy: models load on first use)
+        self._recon = None                 # (source, frame index, Gaussians) currently shown
+        self._render_lock = threading.Lock()
+        self._last_client_render = {}
         self._build_gui()
+
+        @self.server.on_client_connect
+        def _(client):
+            @client.camera.on_update
+            def _(_cam):
+                # Re-render the reconstruction when the user orbits while paused (playback renders anyway).
+                now = time.perf_counter()
+                if self._recon is not None and now - self._last_client_render.get(client.client_id, 0) > 0.05:
+                    self._render_client(client)
 
         # Full driven path, drawn once.
         path = ds.T_vehicle_to_world[:, :3, 3] + [0, 0, 0.05]
@@ -86,6 +103,13 @@ class Viewer:
                                            hint="normal-axis sigma as a fraction of the in-plane sigma")
             self.sl_stride = gui.add_slider("Stride", 1, 8, 1, 4,
                                             hint="subsample the 1/4-res depth grid (browser bandwidth)")
+        with gui.add_folder("Reconstruction"):
+            self.dd_recon = gui.add_dropdown("Depth source", RECON_SOURCES, initial_value="off",
+                                             hint="camera-only models, or lidar for reference")
+            self.sl_rw = gui.add_slider("Render width", 480, 1600, 160, 960)
+            self.cb_dyn = gui.add_checkbox("Mask moving objects", True,
+                                           hint="uses Waymo's ground-truth boxes (stand-in for a detector)")
+            self.md_recon = gui.add_markdown("")
         self.md = gui.add_markdown("")
 
         @self.btn_play.on_click
@@ -107,7 +131,8 @@ class Viewer:
         def _(_):
             self.player.loop = self.cb_loop.value
 
-        for cb in (self.cb_frusta, self.cb_lidar, self.cb_boxes, self.cb_trail, self.dd_view,
+        for cb in (self.dd_recon, self.sl_rw, self.cb_dyn,
+                   self.cb_frusta, self.cb_lidar, self.cb_boxes, self.cb_trail, self.dd_view,
                    self.dd_style, self.sl_scale, self.sl_max, self.sl_thick, self.sl_stride):
             cb.on_update(lambda _: setattr(self, "_dirty", True))
 
@@ -159,7 +184,8 @@ class Viewer:
         else:
             scene.remove_by_name("/lidar")
 
-        self._follow(T)
+        self._follow(T)        # move client cameras first, so the reconstruction renders from the new pose
+        self._update_recon(f)
         if self.sl_frame.value != f.index:
             self.sl_frame.value = f.index
         speed = np.linalg.norm(self.ds.T_vehicle_to_world[min(f.index + 1, len(self.ds) - 1), :3, 3]
@@ -168,6 +194,47 @@ class Viewer:
                            f"**t** {(f.timestamp_us - self.ds.timestamps_us[0]) / 1e6:5.1f} s  \n"
                            f"**ego speed** {speed:4.1f} m/s &nbsp; **viewer** {self._fps:4.1f} Hz  \n"
                            f"**objects** {len(f.boxes)}")
+
+    # ---- reconstruction (rendered server-side with gsplat, shown as the scene background) ----
+    def _update_recon(self, f):
+        name = self.dd_recon.value
+        if name == "off":
+            if self._recon is not None:
+                self._recon = None
+                for client in self.server.get_clients().values():
+                    client.scene.set_background_image(None)
+                self.md_recon.content = ""
+            return
+        if name not in self._recs:
+            self.md_recon.content = f"loading **{name}** ..."
+            self._recs[name] = Reconstructor(make_source(name, self.ds))
+        rec = self._recs[name]
+        rec.mask_dynamic = self.cb_dyn.value
+        if self._recon is None or self._recon[:2] != (name, f.index):
+            self._recon = (name, f.index, rec.step(f))
+            t = rec.timing
+            self.md_recon.content = (f"**{name}** depth {t['depth_ms']:.0f} ms, build {t['build_ms']:.0f} ms  \n"
+                                     f"{t['n_gaussians'] / 1e6:.2f} M Gaussians in window "
+                                     f"({t['frame_gaussians'] / 1e3:.0f} k this frame)")
+        for client in self.server.get_clients().values():
+            self._render_client(client)
+
+    def _render_client(self, client):
+        if self._recon is None:
+            return
+        cam = client.camera
+        W = int(self.sl_rw.value)
+        H = max(16, int(round(W / cam.aspect)))
+        fy = 0.5 * H / np.tan(cam.fov / 2)
+        K = np.array([[fy, 0, W / 2], [0, fy, H / 2], [0, 0, 1.0]])
+        T = np.eye(4)
+        T[:3, :3] = vtf.SO3(np.asarray(cam.wxyz)).as_matrix()
+        T[:3, 3] = cam.position
+        with self._render_lock:
+            img, depth, alpha = render(self._recon[2], T, K, W, H, return_depth=True)
+        depth = np.where(alpha > 0.5, depth, 1e3).astype(np.float32)  # empty pixels: far behind everything
+        client.scene.set_background_image(img, format="jpeg", jpeg_quality=85, depth=depth)
+        self._last_client_render[client.client_id] = time.perf_counter()
 
     def _follow(self, T: np.ndarray):
         view = self.dd_view.value
