@@ -18,6 +18,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from .color import enhance_clahe, enhance_levels
 from .densify import complete_depth, sparse_to_grid
 from .gaussians import SplatStyle, concat, gaussians_from_depth
 
@@ -132,11 +133,14 @@ def moving_mask(means: torch.Tensor, boxes, T_vehicle_to_world: np.ndarray, min_
 
 class Reconstructor:
     def __init__(self, source, style: SplatStyle = SplatStyle(), window: int = 10, radius: float = 60.0,
-                 max_range: float = 70.0, mask_dynamic: bool = True, edge_ratio: float | None = 1.2):
+                 max_range: float = 70.0, mask_dynamic: bool = True, edge_ratio: float | None = 1.2,
+                 color: str = "levels"):
         """edge_ratio: drop depth-edge pixels (see edge_mask); None disables. Applied to camera-only
-        sources (lidar depth is already edge-aware)."""
+        sources (lidar depth is already edge-aware).
+        color: "raw" | "levels" (GPU, default) | "clahe" (OpenCV). Cosmetic only."""
         self.source, self.style = source, style
         self.edge_ratio = edge_ratio
+        self.color = color
         self.window, self.radius, self.max_range = window, radius, max_range
         self.mask_dynamic = mask_dynamic
         self.frames: deque = deque(maxlen=window)  # static Gaussians per frame
@@ -160,7 +164,12 @@ class Reconstructor:
         depth = torch.where(batch.depth > self.max_range, torch.zeros_like(batch.depth), batch.depth)
         if self.edge_ratio and self.source.camera_only:
             depth = torch.where(edge_mask(depth, max_ratio=self.edge_ratio), torch.zeros_like(depth), depth)
-        g = gaussians_from_depth(depth, batch.rgb, batch.K, batch.T, self.style, stride=batch.stride)
+        rgb = batch.rgb
+        if self.color == "levels":
+            rgb = enhance_levels(torch.as_tensor(rgb, device=depth.device).float() / 255.0)
+        elif self.color == "clahe":
+            rgb = enhance_clahe(rgb)
+        g = gaussians_from_depth(depth, rgb, batch.K, batch.T, self.style, stride=batch.stride)
         if self.mask_dynamic:
             dyn = moving_mask(g["means"], f.boxes, f.T_vehicle_to_world)
             self.dynamic = {k: v[dyn] for k, v in g.items()}
