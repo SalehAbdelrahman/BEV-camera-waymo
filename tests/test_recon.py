@@ -3,7 +3,7 @@ import pytest
 import torch
 
 from wlr.dataset import CamView, Frame
-from wlr.recon import DepthBatch, Reconstructor, edge_mask, moving_mask
+from wlr.recon import DepthBatch, Reconstructor, carve_mask, edge_mask, moving_mask
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 
@@ -63,14 +63,61 @@ def make_frame(i, x=0.0):
 
 
 def test_window_eviction_reset_and_radius():
-    rec = Reconstructor(FakeSource(), window=3, radius=1e9, max_range=70.0)
+    rec = Reconstructor(FakeSource(), window=3, radius=1e9, max_range=70.0, fuse=False, align=False)
     sizes = [len(rec.step(make_frame(i))["means"]) for i in range(5)]
     assert sizes[1] == 2 * sizes[0] and sizes[2] == 3 * sizes[0]
     assert sizes[3] == sizes[4] == 3 * sizes[0]        # capped at the window size
     rec.step(make_frame(1))                            # seek backwards -> window resets
     assert len(rec.frames) == 1
-    near = Reconstructor(FakeSource(), window=3, radius=10.0)
+    near = Reconstructor(FakeSource(), window=3, radius=10.0, fuse=False, align=False)
     g = near.step(make_frame(0))
     ego = torch.zeros(2, device="cuda")
     assert (g["means"][:, :2] - ego).norm(dim=1).max() < 10.0
     assert g["means"][:, 2].abs().max() < 0.05         # ground ends up at z = 0 in world
+
+
+KR = np.array([[1000.0, 0, 240], [0, 1000.0, 30], [0, 0, 1]])   # realistic focal (Waymo 1/2 res)
+
+
+class ScaledSource(FakeSource):
+    """Ground seen by a realistic camera; the depth of frame i is multiplied by scales[i]
+    (a model's frame-to-frame scale jitter)."""
+
+    def __init__(self, scales):
+        self.scales = scales
+
+    def __call__(self, f):
+        d = ground(K=KR, H=320, W=480)
+        d[d > 60] = 0
+        T = f.cams["FRONT"].T_cam_to_world
+        return DepthBatch(torch.tensor(d * self.scales[f.index], device="cuda")[None],
+                          np.full((1, 320, 480, 3), 128, np.uint8), KR[None], T[None], stride=4)
+
+
+def test_fusion_keeps_one_copy_of_a_revisited_surface():
+    rec = Reconstructor(FakeSource(), window=10, radius=1e9, align=False)
+    n1 = len(rec.step(make_frame(0))["means"])
+    n2 = len(rec.step(make_frame(1))["means"])          # same pose, same surface
+    assert n2 == n1 and rec.timing["carved"] == n1
+
+
+def test_carve_keeps_occluded_and_out_of_view_drops_floaters_and_sky():
+    T = make_frame(0).cams["FRONT"].T_cam_to_world[None]
+    ref = torch.full((1, H, W), 10.0, device="cuda")    # camera sees a surface 10 m ahead everywhere
+    ref[:, :20] = float("inf")                          # top rows: open sky
+    cam = lambda x, y, z: T[0, :3, :3] @ np.array([x, y, z]) + T[0, :3, 3]  # camera -> world
+    pts = torch.tensor(np.stack([
+        cam(0, 0, 5.0),        # floater in front of the surface      -> carve
+        cam(0, 0, 10.5),       # stale copy on the surface (within 20%) -> carve
+        cam(0, 0, 20.0),       # behind the surface (occluded)          -> keep
+        cam(-0.6, -0.4, 1.0),  # outside the image                     -> keep
+        cam(0, -0.25 * 50, 50.0),  # projects into the sky rows        -> carve
+    ]), dtype=torch.float32, device="cuda")
+    assert carve_mask(pts, ref, K[None], T, tol=0.2).tolist() == [True, True, False, False, True]
+
+
+def test_scale_alignment_pulls_a_jittered_frame_towards_the_window():
+    rec = Reconstructor(ScaledSource([1.0, 1.1]), window=10, radius=1e9, fuse=False, align_strength=0.7)
+    rec.step(make_frame(0))
+    rec.step(make_frame(1))                             # this frame's depth is 10% too far
+    assert abs(rec.timing["scale"] - (1 / 1.1) ** 0.7) < 0.01

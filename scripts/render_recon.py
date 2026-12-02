@@ -36,7 +36,7 @@ def main():
     ap.add_argument("--sources", nargs="+", default=["lidar", "dav2-small", "metric3d-vit-s-fast"])
     ap.add_argument("--view", default="chase")
     ap.add_argument("--size", default="640x360")
-    ap.add_argument("--window", type=int, default=10)
+    ap.add_argument("--window", type=int, default=30)
     ap.add_argument("--max-range", type=float, default=70.0)
     ap.add_argument("--no-dynamic-mask", action="store_true")
     ap.add_argument("--frames", default=None, help="start:stop, e.g. 0:80")
