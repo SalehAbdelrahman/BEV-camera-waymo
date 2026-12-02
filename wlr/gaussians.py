@@ -1,16 +1,18 @@
-"""Turn coloured 3D points into Gaussians that look like surfaces, not noise.
+"""Gaussians that look like surfaces, not noise.
 
-Two corrections over fixed-size isotropic blobs:
+Main path: gaussians_from_depth(). Every source (dense lidar for debugging now, monocular
+depth in milestone 3) arrives as per-camera depth images, and the pixel grid gives each
+sample its neighbours for free:
 
-1. Size from local spacing. Each point's k nearest neighbours give the local sampling density,
-   so sparse/far regions get bigger splats (no holes) and dense/near regions get small ones
-   (no smearing). Clamped to [min_size, max_size].
+1. Size from spacing. A Gaussian spans the vectors to its neighbouring samples, so sparse/far
+   regions get big splats (no holes) and dense/near regions small ones (no smearing).
 
-2. Plane correction ("surfels"). PCA of the neighbourhood gives a local frame: the two largest
-   eigenvectors span the surface, the smallest is the normal. The Gaussian is flattened along
-   the normal and stretched in-plane, so road, walls and kerbs render as continuous sheets.
-   Non-planar neighbourhoods (foliage) have three similar eigenvalues and stay roundish by
-   themselves. No threshold needed.
+2. Plane correction (surfels). The two neighbour vectors span the local surface. The Gaussian
+   is flattened along their normal, so road, walls and kerbs render as continuous sheets from
+   any viewpoint, including the grazing chase-cam angle where camera-facing discs show gaps.
+   Pixels at depth discontinuities fall back to camera-facing discs.
+
+build_gaussians() is the plain fixed-size isotropic version for raw points (the original look).
 """
 from dataclasses import dataclass, replace
 
@@ -20,14 +22,13 @@ import torch
 
 @dataclass
 class SplatStyle:
-    mode: str = "surfel"       # "fixed" | "knn" (isotropic, sized by spacing) | "surfel" (plane-corrected)
+    mode: str = "surfel"       # "fixed" | "footprint" (isotropic, sized by spacing) | "surfel" (plane-corrected)
     fixed_size: float = 0.07   # metres, for mode="fixed"
-    k: int = 10                # neighbours for spacing / PCA
     size_scale: float = 0.6    # sigma = size_scale * neighbourhood std along each axis
     min_size: float = 0.015
     max_size: float = 0.5
     thickness: float = 0.08    # normal-axis sigma floor, as a fraction of the smaller in-plane sigma
-    max_aniso: float = 3.0     # cap in-plane elongation (lidar rings would otherwise make streaks)
+    max_aniso: float = 3.0     # cap in-plane elongation (grazing-angle ground gets very long otherwise)
     opacity: float = 0.95
     dedupe_voxel: float = 0.01  # merge points closer than this (a point can be seen by two cameras)
 
@@ -43,27 +44,6 @@ def _dedupe(pts: torch.Tensor, rgb: torch.Tensor, voxel: float):
     first = torch.full((int(inv.max()) + 1,), len(pts), device=pts.device, dtype=torch.long)
     first.scatter_reduce_(0, inv, torch.arange(len(pts), device=pts.device), reduce="amin")
     return pts[first], rgb[first]
-
-
-@torch.no_grad()
-def local_pca(pts: torch.Tensor, k: int, chunk: int = 2048):
-    """kNN PCA for every point. Returns eigenvalues [N,3] (ascending) and eigenvectors [N,3,3]
-    (columns, matching eigenvalues). Brute force on GPU, chunked; ~O(N^2) but fine for one
-    frame (~40k points)."""
-    n = len(pts)
-    k = min(k, n - 1)
-    evals = torch.empty((n, 3), device=pts.device)
-    evecs = torch.empty((n, 3, 3), device=pts.device)
-    for s in range(0, n, chunk):
-        q = pts[s:s + chunk]
-        d = torch.cdist(q, pts)                          # [B, N]
-        idx = d.topk(k + 1, largest=False).indices       # includes the point itself
-        nb = pts[idx]                                    # [B, k+1, 3]
-        nb = nb - nb.mean(1, keepdim=True)
-        cov = nb.transpose(1, 2) @ nb / k
-        cov = cov + 1e-8 * torch.eye(3, device=pts.device)
-        evals[s:s + chunk], evecs[s:s + chunk] = torch.linalg.eigh(cov)
-    return evals.clamp_min(0), evecs
 
 
 def rotmat_to_quat(R: torch.Tensor) -> torch.Tensor:
@@ -86,39 +66,16 @@ def rotmat_to_quat(R: torch.Tensor) -> torch.Tensor:
 
 
 @torch.no_grad()
-def build_gaussians(pts: np.ndarray, rgb: np.ndarray, style: SplatStyle = SplatStyle(),
+def build_gaussians(pts: np.ndarray, rgb: np.ndarray, style: SplatStyle = SplatStyle(mode="fixed"),
                     device: str = "cuda") -> dict:
-    """Coloured points -> gsplat Gaussian dict (means, quats, scales, opacities, colors)."""
+    """Raw coloured points -> fixed-size isotropic Gaussians (the original 'points' look)."""
     P = torch.as_tensor(np.ascontiguousarray(pts), dtype=torch.float32, device=device)
     C = torch.as_tensor(np.ascontiguousarray(rgb), dtype=torch.float32, device=device) / 255.0
     P, C = _dedupe(P, C, style.dedupe_voxel)
     n = len(P)
     quats = torch.zeros((n, 4), device=device)
     quats[:, 0] = 1
-
-    if style.mode == "fixed" or n < 4:
-        scales = torch.full((n, 3), style.fixed_size, device=device)
-    else:
-        evals, evecs = local_pca(P, style.k)
-        sig = style.size_scale * evals.sqrt()            # ascending: [normal, minor, major]
-        if style.mode == "knn":
-            s = sig[:, 1:].mean(1, keepdim=True).clamp(style.min_size, style.max_size)
-            scales = s.expand(n, 3).contiguous()
-        elif style.mode == "surfel":
-            minor = sig[:, 1].clamp(style.min_size, style.max_size)
-            major = torch.minimum(sig[:, 2].clamp(style.min_size, style.max_size),
-                                  minor * style.max_aniso)
-            normal = torch.maximum(sig[:, 0], style.thickness * minor).clamp(max=style.max_size)
-            # local frame columns: major, minor, normal  (right-handed)
-            R = torch.stack([evecs[:, :, 2], evecs[:, :, 1], evecs[:, :, 0]], 2)
-            flip = torch.linalg.det(R) < 0
-            R[flip, :, 2] *= -1
-            quats = rotmat_to_quat(R)
-            scales = torch.stack([major, minor, normal], 1)
-        else:
-            raise ValueError(f"unknown mode {style.mode}")
-
-    return dict(means=P, quats=quats, scales=scales,
+    return dict(means=P, quats=quats, scales=torch.full((n, 3), style.fixed_size, device=device),
                 opacities=torch.full((n,), style.opacity, device=device), colors=C)
 
 
@@ -135,3 +92,111 @@ def covariances(g: dict) -> np.ndarray:
         2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)], 1).view(-1, 3, 3)
     S2 = torch.diag_embed(g["scales"] ** 2)
     return (R @ S2 @ R.transpose(1, 2)).cpu().numpy()
+
+
+# ---------------------------------------------------------------------------------------------
+# Depth image -> pixel-aligned Gaussians. This is the main path: dense lidar (debug) and
+# monocular depth (milestone 3) both arrive as per-camera depth images.
+# ---------------------------------------------------------------------------------------------
+
+def _pick_side(P, invd, valid, dim, planar_tol, jump_rel):
+    """For each pixel, the difference vector to its neighbour along `dim` (2 = x, 1 = y for
+    [B,h,w] grids) that lies on the same surface. Returns (vec [B,h,w,3], ok [B,h,w]).
+
+    Same-surface test uses inverse depth, which is LINEAR in pixel coordinates on any plane:
+      * planar: forward and backward inverse-depth slopes agree (works at grazing angles too)
+      * otherwise accept the flatter side if its jump is < jump_rel * invd
+    """
+    def shift(t, k):  # t[.., i+k, ..] along dim, zero past the border
+        out = torch.zeros_like(t)
+        n = t.shape[dim]
+        src = t.narrow(dim, max(k, 0), n - abs(k))
+        out.narrow(dim, max(-k, 0), n - abs(k)).copy_(src)
+        return out
+
+    vf = shift(valid, 1) & valid
+    vb = shift(valid, -1) & valid
+    sf = shift(invd, 1) - invd
+    sb = invd - shift(invd, -1)
+    df = shift(P, 1) - P
+    db = P - shift(P, -1)
+    both = vf & vb
+    planar = both & ((sf - sb).abs() <= planar_tol * torch.maximum(sf.abs(), sb.abs()) + 1e-3 * invd)
+    use_f = vf & (~vb | (sf.abs() <= sb.abs()))
+    s_ = torch.where(use_f, sf, sb)
+    vec = torch.where(use_f[..., None], df, db)
+    ok = (vf | vb) & (planar | (s_.abs() < jump_rel * invd))
+    return vec, ok
+
+
+@torch.no_grad()
+def gaussians_from_depth(depth, rgb, K, T_cam_to_world, style: SplatStyle = SplatStyle(),
+                         stride: int = 1, planar_tol: float = 0.25, jump_rel: float = 0.08,
+                         device: str = "cuda") -> dict:
+    """Depth images (0 = unknown) + colour images of the SAME size -> Gaussians in world frame.
+
+    Batched over cameras: depth [B,H,W] (or [H,W]), rgb [B,H,W,3] uint8 or float 0..1,
+    K [B,3,3], T_cam_to_world [B,4,4]. Pad smaller cameras with depth 0. numpy or torch.
+
+    Modes: "fixed" isotropic fixed_size | "footprint" isotropic, sized by the pixel footprint
+    depth*stride/f | "surfel" plane-corrected discs spanning the vectors to neighbouring pixels
+    (no gaps between neighbours, flat along the local normal). Pixels at depth discontinuities
+    fall back to camera-facing footprint discs so foreground never smears into background.
+    """
+    t = lambda a: torch.as_tensor(np.ascontiguousarray(a) if isinstance(a, np.ndarray) else a,
+                                  device=device).float()
+    D, C, Kt, Tt = t(depth), t(rgb), t(K), t(T_cam_to_world)
+    if D.dim() == 2:
+        D, C, Kt, Tt = D[None], C[None], Kt[None], Tt[None]
+    if C.max() > 1.5:
+        C = C / 255.0
+    D, C = D[:, ::stride, ::stride], C[:, ::stride, ::stride]
+    B, h, w = D.shape
+    v = (torch.arange(h, device=device) * stride + (stride - 1) / 2)[None, :, None]
+    u = (torch.arange(w, device=device) * stride + (stride - 1) / 2)[None, None, :]
+    fx, fy = Kt[:, 0, 0, None, None], Kt[:, 1, 1, None, None]
+    cx, cy = Kt[:, 0, 2, None, None], Kt[:, 1, 2, None, None]
+    valid = D > 0
+    P = torch.stack([(u - cx) / fx * D, (v - cy) / fy * D, D], -1)          # camera frame
+    invd = torch.where(valid, 1.0 / D.clamp_min(1e-3), torch.zeros_like(D))
+    foot = (D * stride / fx).clamp_min(1e-4)                                # metres per sample
+
+    bidx = torch.arange(B, device=device)[:, None, None].expand(B, h, w)[valid]
+    Rc2w = Tt[:, :3, :3][bidx]                                              # [n,3,3]
+    means = (Rc2w @ P[valid][..., None])[..., 0] + Tt[:, :3, 3][bidx]
+    n = len(means)
+    lo, hi, c = style.min_size, style.max_size, style.size_scale
+
+    if style.mode == "fixed":
+        scales = torch.full((n, 3), style.fixed_size, device=device)
+        R = Rc2w
+    elif style.mode == "footprint":
+        scales = (c * foot[valid]).clamp(lo, hi)[:, None].expand(n, 3).contiguous()
+        R = Rc2w
+    elif style.mode == "surfel":
+        ex, okx = _pick_side(P, invd, valid, 2, planar_tol, jump_rel)
+        ey, oky = _pick_side(P, invd, valid, 1, planar_tol, jump_rel)
+        ex, ey, ok = ex[valid], ey[valid], (okx & oky)[valid]
+        nrm = torch.cross(ex, ey, dim=1)
+        nn = nrm.norm(dim=1)
+        ok &= nn > 1e-9
+        t1 = ex / ex.norm(dim=1, keepdim=True).clamp_min(1e-9)
+        nz = nrm / nn.clamp_min(1e-12)[:, None]
+        t2 = torch.cross(nz, t1, dim=1)
+        s1 = c * ex.norm(dim=1)
+        s2 = c * (ey * t2).sum(1).abs()
+        minor = torch.minimum(s1, s2).clamp(lo, hi)
+        s1 = torch.minimum(s1.clamp(lo, hi), minor * style.max_aniso)
+        s2 = torch.minimum(s2.clamp(lo, hi), minor * style.max_aniso)
+        Rcam = torch.stack([t1, t2, nz], 2)
+        # fallback at depth discontinuities: camera-facing disc of footprint size
+        fs = (c * foot[valid]).clamp(lo, hi)
+        Rcam = torch.where(ok[:, None, None], Rcam, torch.eye(3, device=device).expand(n, 3, 3))
+        s1, s2 = torch.where(ok, s1, fs), torch.where(ok, s2, fs)
+        scales = torch.stack([s1, s2, style.thickness * torch.minimum(s1, s2)], 1)
+        R = Rc2w @ Rcam
+    else:
+        raise ValueError(f"unknown mode {style.mode}")
+
+    return dict(means=means, quats=rotmat_to_quat(R.contiguous()), scales=scales,
+                opacities=torch.full((n,), style.opacity, device=device), colors=C[valid])

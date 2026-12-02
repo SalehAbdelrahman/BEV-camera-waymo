@@ -88,7 +88,10 @@ class SegmentDataset:
 
     def lidar_depth(self, i: int, cam: str):
         """Sparse lidar depth for evaluation: (uv [N,2] undistorted at this scale, depth [N])."""
-        d = np.load(os.path.join(self.root, "lidar_depth", f"{i:03d}.npz"))
+        if getattr(self, "_lidar_cache", (None,))[0] != i:
+            with np.load(os.path.join(self.root, "lidar_depth", f"{i:03d}.npz")) as z:
+                self._lidar_cache = (i, {k: z[k] for k in z.files})
+        d = self._lidar_cache[1]
         key = f"{cam}_uvd"
         if key not in d:
             return np.zeros((0, 2)), np.zeros(0)

@@ -14,6 +14,8 @@ import viser.transforms as vtf
 
 from . import CAMERAS
 from .dataset import SegmentDataset
+from .densify import lidar_frame_gaussians
+from .gaussians import SplatStyle, covariances
 from .geometry import box_corners, transform
 from .player import SegmentPlayer
 from .render import VIEWS, view_points
@@ -72,6 +74,18 @@ class Viewer:
             self.cb_lidar = gui.add_checkbox("Lidar (debug)", True)
             self.cb_boxes = gui.add_checkbox("Labelled boxes", True)
             self.cb_trail = gui.add_checkbox("Keep lidar trail", False)
+        with gui.add_folder("Gaussians"):
+            self.dd_style = gui.add_dropdown("Lidar style", ("points", "footprint", "surfel"),
+                                             initial_value="surfel",
+                                             hint="points: raw returns | footprint: dense depth, "
+                                                  "isotropic | surfel: dense depth, plane-corrected")
+            self.sl_scale = gui.add_slider("Size scale", 0.2, 1.5, 0.05, SplatStyle.size_scale,
+                                           hint="sigma = scale x spacing to neighbouring samples")
+            self.sl_max = gui.add_slider("Max size (m)", 0.1, 2.0, 0.05, SplatStyle.max_size)
+            self.sl_thick = gui.add_slider("Thickness", 0.02, 1.0, 0.02, SplatStyle.thickness,
+                                           hint="normal-axis sigma as a fraction of the in-plane sigma")
+            self.sl_stride = gui.add_slider("Stride", 1, 8, 1, 4,
+                                            hint="subsample the 1/4-res depth grid (browser bandwidth)")
         self.md = gui.add_markdown("")
 
         @self.btn_play.on_click
@@ -93,7 +107,8 @@ class Viewer:
         def _(_):
             self.player.loop = self.cb_loop.value
 
-        for cb in (self.cb_frusta, self.cb_lidar, self.cb_boxes, self.cb_trail, self.dd_view):
+        for cb in (self.cb_frusta, self.cb_lidar, self.cb_boxes, self.cb_trail, self.dd_view,
+                   self.dd_style, self.sl_scale, self.sl_max, self.sl_thick, self.sl_stride):
             cb.on_update(lambda _: setattr(self, "_dirty", True))
 
     # ---- scene -----------------------------------------------------------------------
@@ -128,9 +143,17 @@ class Viewer:
             scene.remove_by_name("/boxes/static")
 
         if self.cb_lidar.value:
-            pts, rgb = self.ds.lidar_world(f, max_points=60000, seed=f.index)
             name = f"/lidar/trail/{f.index:03d}" if self.cb_trail.value else "/lidar/current"
-            scene.add_point_cloud(name, pts.astype(np.float32), rgb, point_size=0.12)
+            if self.dd_style.value == "points":
+                pts, rgb = self.ds.lidar_world(f, max_points=60000, seed=f.index)
+                scene.add_point_cloud(name, pts.astype(np.float32), rgb, point_size=0.12)
+            else:
+                style = SplatStyle(mode=self.dd_style.value, size_scale=self.sl_scale.value,
+                                   max_size=self.sl_max.value, thickness=self.sl_thick.value)
+                g = lidar_frame_gaussians(self.ds, f, style, stride=int(self.sl_stride.value))
+                scene.add_gaussian_splats(
+                    name, centers=g["means"].cpu().numpy(), covariances=covariances(g),
+                    rgbs=g["colors"].cpu().numpy(), opacities=g["opacities"][:, None].cpu().numpy())
             if not self.cb_trail.value:
                 scene.remove_by_name("/lidar/trail")
         else:

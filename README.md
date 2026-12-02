@@ -100,6 +100,56 @@ python scripts/render_chase.py --realtime   # headless: out/chase.mp4 + out/chas
 
 **Blind spot:** the area behind and beside the car stays empty, because the five cameras cover only ~230°, all facing forward. The chase view sits in that gap, and the camera-only reconstruction will have it too.
 
+## Gaussian size and plane correction
+
+Every depth source arrives as per-camera depth images: dense lidar now, monocular depth in milestone 3. [wlr/gaussians.py](wlr/gaussians.py) `gaussians_from_depth` turns them into Gaussians, batched over the 5 cameras on the GPU. Three styles:
+
+| Style | What it does | Where it falls short |
+|---|---|---|
+| `points` | Raw lidar returns, fixed 0.07 m isotropic, no anti-aliasing. The original look | Noisy; ring gaps and stray returns show |
+| `footprint` | Dense depth; isotropic, sized from the pixel footprint `depth × stride / f` | Discs face the camera, so ground seen at grazing angles from the chase view shows dotted rows |
+| `surfel` (default) | Dense depth with **plane correction** (below) | |
+
+How `surfel` works:
+- Each Gaussian is a disc spanning the vectors to its neighbouring pixels, flattened along their normal.
+- Road, walls and kerbs become continuous sheets from any viewpoint.
+- Size follows the actual sample spacing: big where sparse, small where dense.
+- At depth edges, a pixel falls back to a camera-facing disc, so foreground never smears into background. Same-surface tests use inverse depth, which is linear in pixel coordinates on any plane.
+
+Rendering uses gsplat's anti-aliased mode, so splats smaller than a pixel fade instead of sparkling.
+
+**Densifying lidar** ([wlr/densify.py](wlr/densify.py)):
+- Gaps between rings are filled by linear interpolation of **inverse depth**, which is exact on planes.
+- Fills only happen between returns on the same surface, at most 31 px apart.
+- Isolated returns are dropped.
+- An earlier copy-based fill (IP-Basic-style dilation) turned the ground into a staircase of flat steps, which rendered as stripes.
+
+**Timings** (one frame, 5 cameras, batched on GPU):
+
+| | Time |
+|---|---|
+| Build | ~54 ms (about half is reading the lidar file) |
+| Chase-video frame (build + render of a 10-frame window) | ~74 ms median |
+| Viewer update, `surfel` style | ~76 ms |
+
+The real-time chase video now plays the 19.9 s segment in 19.9 s.
+
+```bash
+python scripts/compare_splats.py --frames 60 130            # out/splat_compare.jpg: styles side by side
+python scripts/render_chase.py --all --realtime             # out/chase_{points,footprint,surfel}_chase.mp4
+python scripts/render_chase.py --mode surfel --view "low chase"
+```
+
+The viewer's *Gaussians* panel switches style live, with sliders for size scale, max size, thickness and stride. Stride limits browser bandwidth.
+
+**Earlier chase videos are kept for comparison:**
+
+| File | Version |
+|---|---|
+| `out/chase_v0_points-fixed.mp4` | Original |
+| `out/chase_v1_points.mp4` | Points, rerun |
+| `out/chase_v1_{footprint,surfel}-dilationfill.mp4` | First densify attempt (staircase artefacts) |
+
 ## Notes from the Waymo tooling
 
 - The camera-only tutorial ([tutorial_camera_only.ipynb](../tutorial_camera_only.ipynb)) is about **3D detection**: camera-synced boxes, projected 2D boxes and LET-mAP metrics. It has no depth, reconstruction or rendering code.
