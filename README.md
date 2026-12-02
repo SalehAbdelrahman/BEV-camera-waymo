@@ -20,7 +20,7 @@ Lidar is used **only for evaluation**.
 |---|---|
 | 1. Extractor + calibration check | done |
 | 2. Segment player + viser viewer | done |
-| 3. Live mono-depth → Gaussians | next |
+| 3. Live mono-depth → Gaussians | depth model chosen (benchmark below); live reconstructor next |
 | 4. Motion-stereo baseline | |
 | 5. Offline per-scene 3DGS | |
 | 6. Evaluation (depth vs lidar, PSNR, Hz) | |
@@ -149,6 +149,77 @@ The viewer's *Gaussians* panel switches style live, with sliders for size scale,
 | `out/chase_v0_points-fixed.mp4` | Original |
 | `out/chase_v1_points.mp4` | Points, rerun |
 | `out/chase_v1_{footprint,surfel}-dilationfill.mp4` | First densify attempt (staircase artefacts) |
+
+## Depth model benchmark (milestone 3, step 1)
+
+```bash
+python scripts/bench_depth.py      # out/depth_bench.{md,json,jpg}: 4 models, 20 frames x 5 cams vs lidar
+python scripts/sweep_metric3d.py   # Metric3D speed/accuracy: input size, refinement iters, dtype
+python scripts/calib_metric3d.py   # resolution scale: calibrate on segment A, validate on held-out B
+```
+
+### Four models on segment `10526338824408452410`
+
+Scored on 20 frames, lidar depth 1–80 m. Scale columns:
+- **raw:** model output as-is.
+- **ground/cam, ground/frame:** the camera-only ground-plane scale fix, per camera or shared across the frame.
+- **oracle:** per-image median lidar scale. Eval only; it isolates shape error from scale error.
+- **normal err:** median angle to true "up" on lidar ground points.
+
+| model | ms / 5 cams | VRAM GB | AbsRel raw | AbsRel ground/cam | AbsRel ground/frame | AbsRel oracle | d1 ground/frame | RMSE ground/frame | scale mean | scale std | ground-fit fail | normal err (head / depth-diff) |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| dav2-small | 112 | 0.8 | 0.227 | 0.402 | 0.290 | 0.164 | 0.567 | 8.61 | 1.217 | 0.047 | 0% | nan / 4.3 |
+| dav2-base | 270 | 1.6 | 0.247 | 0.444 | 0.319 | 0.167 | 0.513 | 9.24 | 1.205 | 0.043 | 0% | nan / 3.7 |
+| metric3d-vit-s | 812 | 3.8 | 0.075 | 0.106 | 0.091 | 0.063 | 0.921 | 4.35 | 0.939 | 0.046 | 0% | 3.1 / 3.3 |
+| metric3d-vit-l | 15775 | 11.7 | 0.051 | 0.102 | 0.085 | 0.047 | 0.957 | 3.36 | 0.922 | 0.048 | 0% | 2.8 / 3.1 |
+
+**Findings:**
+
+- **Metric3D v2 is about 3× more accurate than Depth Anything V2.** Raw AbsRel is 0.075 (ViT-S) vs 0.227 (DAv2-S). Even with perfect scale (oracle) DAv2 stays at 0.164, so its errors are in shape, not just scale: far structure blurs and the sky is pinned at its 80 m cap. This matches the concern that its metric head only ever saw Virtual KITTI's camera. DAv2-Base is no better than Small.
+- **Metric3D's raw output is already metric.** Raw 0.075 vs oracle 0.063.
+- **The ground-plane scale fix makes every model worse,** so it is not used. On *lidar* depth the same fit puts the camera at 2.17–2.52 m instead of 2.12 m. The road under the car isn't one plane: camber, gutters, driveways sloping down, raised lawns. The side cameras never see the road under the wheels at all.
+- **Metric3D's normal head:** ground normals within 3.1° (ViT-S), slightly better than normals from depth differences (3.3°). A candidate for orienting surfels later.
+- **ViT-L** (11.7 GB peak) is at the 12 GB limit and takes 15.8 s per frame under WSL. Reference only.
+
+### Making Metric3D ViT-S fast enough
+
+All runs use the 5 cameras at 1/2 resolution:
+
+| Change | Effect |
+|---|---|
+| fp16 instead of bf16 | ~12% faster, same accuracy |
+| Refinement iterations 4 → 2 | Costs 0.002 AbsRel |
+| Smaller inputs | Keep the depth **shape** (oracle AbsRel 0.065 at 532×924, 0.069 at 448×784) but shrink the **scale** systematically, roughly (H/616)^0.55 |
+
+One constant per input size fixes the scale shrink. That constant comes from lidar, so it is fitted on segment A and tested on the untouched segment B:
+
+Calibrated on `10526338824408452410_5714_660_5734_660`, tested on held-out `10017090168044687777_6380_000_6400_000`. ViT-S, 2 refinement iters, fp16.
+
+| input | ms / 5 cams | Hz | scale factor (from A) | B AbsRel raw | B AbsRel calibrated | B d1 calibrated | B per-image scale std |
+|---|---|---|---|---|---|---|---|
+| 616x1064 | 662 | 1.5 | 1.021 | 0.129 | 0.129 | 0.856 | 0.128 |
+| 532x924 | 448 | 2.2 | 1.109 | 0.151 | 0.133 | 0.854 | 0.131 |
+| 448x784 | 278 | 3.6 | 1.221 | 0.200 | 0.140 | 0.844 | 0.142 |
+| 392x672 | 213 | 4.7 | 1.313 | 0.243 | 0.146 | 0.829 | 0.139 |
+
+### Decision
+
+| Preset | Settings | Use |
+|---|---|---|
+| `metric3d-vit-s-fast` (**live default**) | 448×784, 2 iterations, fp16, calibrated | ~3.6 Hz for 5 cameras; held-out AbsRel 0.140 vs 0.129 at native resolution |
+| `metric3d-vit-s` | Native 616×1064, raw | Offline quality runs |
+
+The calibration lives in [wlr/metric3d_calib.json](wlr/metric3d_calib.json), along with the segment it was fitted on.
+
+**Caveats:**
+- I couldn't confirm whether Metric3D v2 was trained on Waymo.
+- Segment B is harder than A: native AbsRel 0.129 vs 0.075. Its per-image scale also varies about ±13% from frame to frame, which will show as flicker and is a problem for the live window.
+
+**Setup notes:**
+- `transformers==4.46.3` is pinned (5.x needs torch ≥ 2.6).
+- Metric3D needs `mmengine` and `timm`.
+- [wlr/_shims/mmcv](wlr/_shims/mmcv) stands in for the one `mmcv` import Metric3D only uses for environment logging; real mmcv needs a CUDA compiler.
+- Metric3D weights come from the torch hub cache that the `CV` project already populated.
 
 ## Notes from the Waymo tooling
 
