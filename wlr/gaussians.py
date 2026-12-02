@@ -152,8 +152,9 @@ def gaussians_from_depth(depth, rgb, K, T_cam_to_world, style: SplatStyle = Spla
         C = C / 255.0
     D, C = D[:, ::stride, ::stride], C[:, ::stride, ::stride]
     B, h, w = D.shape
-    v = (torch.arange(h, device=device) * stride + (stride - 1) / 2)[None, :, None]
-    u = (torch.arange(w, device=device) * stride + (stride - 1) / 2)[None, None, :]
+    # D[::stride] keeps pixel j*stride, whose centre is at coordinate j*stride (OpenCV convention)
+    v = (torch.arange(h, device=device) * stride).float()[None, :, None]
+    u = (torch.arange(w, device=device) * stride).float()[None, None, :]
     fx, fy = Kt[:, 0, 0, None, None], Kt[:, 1, 1, None, None]
     cx, cy = Kt[:, 0, 2, None, None], Kt[:, 1, 2, None, None]
     valid = D > 0

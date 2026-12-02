@@ -20,8 +20,8 @@ def sparse_to_grid(uv: np.ndarray, depth: np.ndarray, h: int, w: int, scale: flo
     g = np.zeros((h, w), np.float32)
     if len(depth) == 0:
         return g
-    u = np.clip((uv[:, 0] * scale).astype(int), 0, w - 1)
-    v = np.clip((uv[:, 1] * scale).astype(int), 0, h - 1)
+    u = np.clip(np.round(uv[:, 0] * scale).astype(int), 0, w - 1)
+    v = np.clip(np.round(uv[:, 1] * scale).astype(int), 0, h - 1)
     order = np.argsort(-depth)                     # write far first, near last -> near wins
     g[v[order], u[order]] = depth[order]
     return g
