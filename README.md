@@ -167,7 +167,7 @@ Scored on 20 frames, lidar depth 1–80 m. Scale columns:
 - **normal err:** median angle to true "up" on lidar ground points.
 
 | model | ms / 5 cams | VRAM GB | AbsRel raw | AbsRel ground/cam | AbsRel ground/frame | AbsRel oracle | d1 ground/frame | RMSE ground/frame | scale mean | scale std | ground-fit fail | normal err (head / depth-diff) |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | dav2-small | 112 | 0.8 | 0.227 | 0.402 | 0.290 | 0.164 | 0.567 | 8.61 | 1.217 | 0.047 | 0% | nan / 4.3 |
 | dav2-base | 270 | 1.6 | 0.247 | 0.444 | 0.319 | 0.167 | 0.513 | 9.24 | 1.205 | 0.043 | 0% | nan / 3.7 |
 | metric3d-vit-s | 812 | 3.8 | 0.075 | 0.106 | 0.091 | 0.063 | 0.921 | 4.35 | 0.939 | 0.046 | 0% | 3.1 / 3.3 |
