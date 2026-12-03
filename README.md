@@ -290,6 +290,30 @@ Known artefact: thin sky-coloured slivers at kerb and roof edges now persist unt
 - **Overcast sky** on segment B is sometimes missed by the sky mask, leaving white sheets with dav2-small.
 - **Earlier renders kept for comparison:** `out/recon_*_105263_*_v1.*` were made before the faster sky mask; they look the same. The very first render, before the sky and edge fixes, was overwritten.
 
+## Recording trials
+
+```bash
+python scripts/record_trial.py --name my-change            # both segments, chase view, ~10 min
+python scripts/record_trial.py --name quick --segments A --frames 0:60
+python scripts/record_trial.py --name views --views chase "low chase"
+```
+
+This writes `out/trials/<date>_<time>_<name>/` with these subfolders:
+
+| Folder | Contents |
+|---|---|
+| `compare/` | Side-by-side video of all sources, plus a contact sheet |
+| `lidar/`, `dav2-small/`, `metric3d-vit-s-fast/` | Individual videos |
+| `timing/` | Timing tables |
+
+The folder also gets `trial.md` (commit, settings, encoder, timings, file list) and `run.log`.
+
+Each source is rendered once at 1280×720 for its own video. The comparison tiles are area-downsampled from those frames to 640×360. Videos are H.264 (CRF 17 individual, 20 compare) when `imageio-ffmpeg` is installed; otherwise they fall back to OpenCV's lower-quality `mp4v`:
+
+```bash
+pip install imageio-ffmpeg     # recommended for trial videos
+```
+
 ## Ego vehicle model
 
 [wlr/ego.py](wlr/ego.py) builds a procedural Waymo-style Jaguar I-PACE in code, using reference renders for its shapes and colours. The 2019 dataset was recorded with Chrysler Pacificas, so this is a stand-in for the look, not the recording vehicle.
