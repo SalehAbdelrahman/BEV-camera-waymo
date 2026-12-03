@@ -145,3 +145,12 @@ def test_scale_alignment_pulls_a_jittered_frame_towards_the_window():
     rec.step(make_frame(0))
     rec.step(make_frame(1))                             # this frame's depth is 10% too far
     assert abs(rec.timing["scale"] - (1 / 1.1) ** 0.7) < 0.01
+
+
+def test_render_of_nothing_is_background_not_a_crash():
+    from wlr.render import render
+    empty = {k: torch.zeros((0,) + s, device="cuda") for k, s in
+             (("means", (3,)), ("quats", (4,)), ("scales", (3,)), ("opacities", ()), ("colors", (3,)))}
+    img, depth, alpha = render(empty, np.eye(4), np.array([[50.0, 0, 32], [0, 50.0, 24], [0, 0, 1]]), 64, 48,
+                               background=(0, 0.5, 1), return_depth=True)
+    assert img.shape == (48, 64, 3) and tuple(img[0, 0]) == (0, 128, 255) and alpha.max() == 0

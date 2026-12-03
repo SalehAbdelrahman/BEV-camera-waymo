@@ -48,6 +48,12 @@ def render(g: dict, T_cam_to_world: np.ndarray, K: np.ndarray, width: int, heigh
     shrink below a pixel fade instead of flickering (the main source of distant 'sparkle')."""
     from gsplat import rasterization
 
+    if len(g["means"]) == 0:      # gsplat divides by zero (SIGFPE, kills the process) on an empty set
+        img = np.empty((height, width, 3), np.uint8)
+        img[:] = (np.asarray(background) * 255).round().astype(np.uint8)
+        if not return_depth:
+            return img
+        return img, np.zeros((height, width), np.float32), np.zeros((height, width), np.float32)
     dev = g["means"].device
     viewmat = torch.as_tensor(inv_T(T_cam_to_world), dtype=torch.float32, device=dev)[None]
     Kt = torch.as_tensor(K, dtype=torch.float32, device=dev)[None]

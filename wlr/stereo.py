@@ -48,6 +48,10 @@ def _kernels(compile_: bool):
     _PROJECT, _COST = _project, _cost
     if compile_:
         try:
+            import torch._inductor.config as inductor_config
+            # compile in-process: inductor's default worker pool forks, which crashed (SIGFPE) in the
+            # viewer, a process that already runs viser's server threads
+            inductor_config.compile_threads = 1
             _PROJECT = torch.compile(_project, dynamic=False)
             _COST = torch.compile(_cost, dynamic=False)
         except Exception as e:      # noqa: BLE001
