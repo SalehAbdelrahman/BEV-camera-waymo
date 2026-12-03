@@ -23,7 +23,7 @@ from wlr.dataset import SegmentDataset
 from wlr.densify import lidar_frame_gaussians
 from wlr.player import SegmentPlayer
 from wlr.gaussians import SplatStyle, build_gaussians, concat
-from wlr.ego import with_ego
+from wlr.ego import wheel_angle, with_ego
 from wlr.render import intrinsics, look_at, render, view_points
 
 
@@ -73,7 +73,8 @@ def run(a, mode):
         eye, target = view_points(f.T_vehicle_to_world, a.view)
         g = concat(list(window))
         if not a.no_ego:
-            g = with_ego(g, f.T_vehicle_to_world, a.ego_model)
+            g = with_ego(g, f.T_vehicle_to_world, a.ego_model,
+                             wheel_rad=wheel_angle(ds.T_vehicle_to_world, f.index))
         img = render(g, look_at(eye, target), K, W, H, antialiased=aa)
         lat.append(time.perf_counter() - t0)
         cv2.putText(img, f"{mode}  frame {f.index}", (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)

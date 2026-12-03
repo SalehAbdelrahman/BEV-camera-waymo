@@ -20,7 +20,7 @@ from wlr import CAMERAS
 from wlr.dataset import SegmentDataset
 from wlr.gaussians import SplatStyle
 from wlr.recon import Reconstructor, make_source
-from wlr.ego import with_ego
+from wlr.ego import wheel_angle, with_ego
 from wlr.render import intrinsics, look_at, render, view_points
 
 
@@ -74,7 +74,8 @@ def main():
         for s, rec in recs.items():
             g = rec.step(f)
             if not a.no_ego:
-                g = with_ego(g, f.T_vehicle_to_world, a.ego_model)
+                g = with_ego(g, f.T_vehicle_to_world, a.ego_model,
+                             wheel_rad=wheel_angle(ds.T_vehicle_to_world, f.index))
             ev = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
             ev[0].record()
             img = render(g, C, K, W, H)

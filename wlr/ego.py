@@ -47,6 +47,7 @@ class Part:
     name: str
     mesh: trimesh.Trimesh
     color: tuple
+    pivot: tuple | None = None      # wheel centre: the part spins about the y axis through it
 
 
 # ---- body: lofted cross-sections along x ----------------------------------------------------
@@ -64,20 +65,25 @@ def _smooth(x, y, sigma):
 
 
 def profiles(xs: np.ndarray):
-    """Side-profile curves at stations xs: top, bottom (with wheel arches), belt, half widths."""
+    """Side-profile curves at stations xs: top, floor, side bottom (raised by the wheel arches),
+    belt, half widths."""
     fine = np.linspace(X_REAR, X_FRONT, 1000)
     zt = np.interp(xs, fine, _smooth(fine, np.interp(fine, *_TOP.T), 0.06))
     zb = np.interp(xs, *_BOT.T)
+    zl = zb.copy()
     for xw in (0.0, WHEELBASE):
         d = np.abs(xs - xw)
         arch = TYRE_R + np.sqrt(np.clip(ARCH_R ** 2 - d ** 2, 0, None))
-        zb = np.where(d < ARCH_R, np.maximum(zb, arch), zb)
+        zl = np.where(d < ARCH_R, np.maximum(zl, arch), zl)
     belt = np.minimum(np.interp(xs, *_BELT.T), zt - 0.08)
     u = np.abs((xs - (X_REAR + X_FRONT) / 2) / ((X_FRONT - X_REAR) / 2))
     w = np.maximum(1.0 * (1 - np.clip(u, 0, 1) ** 6) ** (1 / 6), 0.80)
     h = np.clip((zt - belt) / 0.45, 0, 1)
     wt = w * (0.90 - 0.24 * h)
-    return zt, zb, belt, w, wt
+    return zt, zb, zl, belt, w, wt
+
+
+WELL = 0.36     # wheel-well depth in from the body side
 
 
 def _chaikin(p: np.ndarray, n: int = 2) -> np.ndarray:
@@ -94,13 +100,16 @@ def _resample(p: np.ndarray, n: int) -> np.ndarray:
     return np.stack([np.interp(t, s, p[:, 0]), np.interp(t, s, p[:, 1])], 1)
 
 
-def _section(zt, zb, belt, w, wt, n: int):
-    """Closed cross-section (y, z) ring: bottom centre -> right side -> roof -> left side."""
-    zs = max(belt, zb + 0.17)
+def _section(zt, zb, zl, belt, w, wt, n: int):
+    """Closed cross-section (y, z) ring: bottom centre -> right side -> roof -> left side.
+    Over a wheel the outer WELL metres of the floor step up to the arch height zl, leaving a
+    closed wheel well instead of a tunnel through the car."""
+    zs = max(belt, zl + 0.17)
     zt = max(zt, zs + 0.06)
-    half = np.array([(0, zb), (w - 0.10, zb), (w - 0.02, zb + 0.06), (w, zb + 0.16), (w, zs - 0.04),
+    wi = w - WELL
+    half = np.array([(0, zb), (wi, zb), (wi, zl), (w - 0.10, zl), (w - 0.02, zl + 0.06), (w, zl + 0.16), (w, zs - 0.04),
                      (w - 0.015, zs), (wt + 0.05, zt - 0.08), (wt - 0.12, zt - 0.01), (0, zt)])
-    half = _chaikin(half)
+    half = _chaikin(half, 1)
     full = np.concatenate([half, half[-2::-1] * [-1, 1]])      # right side up, left side down
     return _resample(full, n + 1)[:-1]                          # drop the duplicated start
 
@@ -134,11 +143,11 @@ def _body_mesh(n_x: int = 140, n_ring: int = 96) -> trimesh.Trimesh:
 def _body_colour(c: np.ndarray, n: np.ndarray) -> list:
     x, y, z = c.T
     ay, ny = np.abs(y), np.abs(n[:, 1])
-    zt, zb, belt, w, wt = profiles(x)
+    zt, zb, zl, belt, w, wt = profiles(x)
     col = np.full(len(c), "white", dtype=object)
     col[z < zb + 0.06] = "trim"
     for xw in (0.0, WHEELBASE):
-        col[(np.hypot(x - xw, z - TYRE_R) < ARCH_R + 0.05) & (ny > 0.3)] = "trim"
+        col[(np.hypot(x - xw, z - TYRE_R) < ARCH_R + 0.05) & ((ny > 0.3) | (n[:, 2] < -0.5))] = "trim"
     col[(ny > 0.6) & (z > 0.38) & (z < 0.45) & (x > 0.45) & (x < 2.55)] = "trim"      # door stripe
     col[(x > 3.55) & (ay < 0.42) & (z > 0.42) & (z < 0.74)] = "trim"                  # grille
     col[(x > 3.38) & (ay > 0.30) & (ay < 0.90) & (z > 0.74) & (z < 0.86) & (n[:, 0] > 0.35)] = "light"
@@ -195,14 +204,15 @@ def _wheel(xw, side):
         for j in range(na):
             q = (i * na + j, (i + 1) * na + j, (i + 1) * na + (j + 1) % na, i * na + (j + 1) % na)
             tris = [(q[0], q[1], q[2]), (q[0], q[2], q[3])]
-            if side < 0:
+            if side > 0:                                    # face outwards (+y on the left side)
                 tris = [t[::-1] for t in tris]
             spoke = (j % 12) < 5 or i == nr - 2                 # 5 spokes + outer rim lip
             (spokes if spoke else gaps).extend(tris)
     hub = trimesh.creation.cylinder(radius=0.07, height=0.02, sections=24, transform=R)
     hub.apply_translation((xw, yo, TYRE_R))
-    return [Part("tyre", tyre, TYRE), Part("rim", trimesh.Trimesh(V, spokes, process=False), RIM),
-            Part("rim_gap", trimesh.Trimesh(V, gaps, process=False), TRIM), Part("hub", hub, RIM)]
+    c = (xw, y, TYRE_R)
+    return [Part("tyre", tyre, TYRE, c), Part("rim", trimesh.Trimesh(V, spokes, process=False), RIM, c),
+            Part("rim_gap", trimesh.Trimesh(V, gaps, process=False), TRIM, c), Part("hub", hub, RIM, c)]
 
 
 def build_ipace() -> list:
@@ -278,7 +288,7 @@ LIGHT_DIR = np.array([-0.4, 0.5, 0.8]) / np.linalg.norm([-0.4, 0.5, 0.8])
 @lru_cache(maxsize=4)
 def _local_gaussians(path: str | None, spacing: float, device: str = "cuda"):
     """Area-sampled flat surfels in the vehicle frame (means, R, scales, colours, opacities)."""
-    P, N, C, S = [], [], [], []
+    P, N, C, S, PV = [], [], [], [], []
     for part in load_parts(path):
         v, f = trimesh.remesh.subdivide_to_size(part.mesh.vertices, part.mesh.faces, max_edge=spacing)
         m = trimesh.Trimesh(v, f, process=False)
@@ -287,32 +297,58 @@ def _local_gaussians(path: str | None, spacing: float, device: str = "cuda"):
         N.append(m.face_normals[keep])
         S.append(np.sqrt(m.area_faces[keep]))
         C.append(np.tile(np.array(part.color, float) / 255, (int(keep.sum()), 1)))
-    P, N, C, S = (np.concatenate(a) for a in (P, N, C, S))
+        PV.append(np.tile(part.pivot if part.pivot else (np.nan,) * 3, (int(keep.sum()), 1)))
+    P, N, C, S, PV = (np.concatenate(a) for a in (P, N, C, S, PV))
     shade = 0.55 + 0.30 * np.clip(N @ LIGHT_DIR, 0, None) + 0.15 * np.clip(N[:, 2], 0, None)
     C = np.clip(C * shade[:, None], 0, 1)
     # rotation with the normal as the local z axis
     t = np.cross(N, np.where(np.abs(N[:, :1]) < 0.9, [[1.0, 0, 0]], [[0, 1.0, 0]]))
     t /= np.linalg.norm(t, axis=1, keepdims=True)
     R = np.stack([t, np.cross(N, t), N], 2)
-    s = np.clip(S * 0.75, 0.002, spacing)           # sigma ~ face size: even coverage, crisp edges
+    s = np.clip(S * 0.8, 0.002, spacing * 0.5)      # sigma ~ face size: even coverage, crisp edges
     scales = np.stack([s, s, s * 0.1], 1)
     f = lambda a: torch.as_tensor(a, dtype=torch.float32, device=device)
+    wheel = ~np.isnan(PV[:, 0])
     return dict(means=f(P), R=f(R), scales=f(scales), colors=f(C),
-                opacities=torch.ones(len(P), device=device))
+                opacities=torch.ones(len(P), device=device),
+                wheel=torch.as_tensor(wheel, device=device), pivot=f(np.nan_to_num(PV)))
+
+
+def _rot_y(a: float) -> np.ndarray:
+    c, s = np.cos(a), np.sin(a)
+    return np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]])
+
+
+def wheel_angle(T_vehicle_to_world: np.ndarray, index: int) -> float:
+    """Rolling angle (rad) of the wheels at frame `index`: distance driven so far / tyre radius.
+    Positive = rolling forward (top of the wheel moves towards +x)."""
+    d = np.linalg.norm(np.diff(T_vehicle_to_world[: index + 1, :3, 3], axis=0), axis=1)
+    fwd = np.einsum("ij,ij->i", np.diff(T_vehicle_to_world[: index + 1, :3, 3], axis=0),
+                    T_vehicle_to_world[:index, :3, 0])
+    return float(np.sum(np.sign(fwd) * d) / TYRE_R)
 
 
 @torch.no_grad()
 def ego_gaussians(T_vehicle_to_world: np.ndarray, path: str | None = None, spacing: float = 0.03,
-                  device: str = "cuda") -> dict:
-    """The ego model as Gaussians in world space (same keys as gaussians_from_depth)."""
+                  device: str = "cuda", wheel_rad: float = 0.0) -> dict:
+    """The ego model as Gaussians in world space (same keys as gaussians_from_depth), with the
+    wheels rolled by wheel_rad (see wheel_angle)."""
     g = _local_gaussians(path, spacing, device)
+    means, R = g["means"], g["R"]
+    if wheel_rad and bool(g["wheel"].any()):
+        Ry = torch.as_tensor(_rot_y(wheel_rad), dtype=torch.float32, device=device)
+        w = g["wheel"]
+        means = means.clone()
+        R = R.clone()
+        means[w] = (means[w] - g["pivot"][w]) @ Ry.T + g["pivot"][w]
+        R[w] = Ry @ R[w]
     T = torch.as_tensor(T_vehicle_to_world, dtype=torch.float32, device=device)
-    return dict(means=g["means"] @ T[:3, :3].T + T[:3, 3], quats=rotmat_to_quat(T[:3, :3] @ g["R"]),
+    return dict(means=means @ T[:3, :3].T + T[:3, 3], quats=rotmat_to_quat(T[:3, :3] @ R),
                 scales=g["scales"], opacities=g["opacities"], colors=g["colors"])
 
 
-def with_ego(g: dict, T_vehicle_to_world: np.ndarray, path: str | None = None) -> dict:
-    e = ego_gaussians(T_vehicle_to_world, path, device=g["means"].device)
+def with_ego(g: dict, T_vehicle_to_world: np.ndarray, path: str | None = None, wheel_rad: float = 0.0) -> dict:
+    e = ego_gaussians(T_vehicle_to_world, path, device=g["means"].device, wheel_rad=wheel_rad)
     return {k: torch.cat([g[k], e[k]]) for k in e}
 
 

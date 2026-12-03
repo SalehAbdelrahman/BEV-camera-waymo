@@ -24,3 +24,27 @@ def test_ego_gaussians_follow_the_vehicle_pose():
     exp = g0["means"] @ R.T + torch.tensor([10, 5, 0.3], device="cuda")
     assert torch.allclose(g1["means"], exp, atol=1e-4)
     assert torch.allclose(g1["quats"].norm(dim=1), torch.ones(len(g1["quats"]), device="cuda"), atol=1e-4)
+
+
+def test_wheels_roll_with_distance_and_stay_on_their_axle():
+    from wlr.ego import TYRE_R, wheel_angle
+    T = np.tile(np.eye(4), (3, 1, 1))
+    T[:, 0, 3] = [0.0, 1.0, 2.5]                         # driving forward along +x
+    assert abs(wheel_angle(T, 2) - 2.5 / TYRE_R) < 1e-9
+    g0, g1 = ego_gaussians(np.eye(4)), ego_gaussians(np.eye(4), wheel_rad=1.0)
+    body = ~_wheel_mask()
+    assert torch.equal(g0["means"][body], g1["means"][body])          # only the wheels move
+    w = _wheel_mask()
+    r0 = (g0["means"][w] - _pivots()[w]).norm(dim=1)
+    r1 = (g1["means"][w] - _pivots()[w]).norm(dim=1)
+    assert torch.allclose(r0, r1, atol=1e-5)                          # rotation about the axle
+
+
+def _wheel_mask():
+    from wlr.ego import _local_gaussians
+    return _local_gaussians(None, 0.03, "cuda")["wheel"]
+
+
+def _pivots():
+    from wlr.ego import _local_gaussians
+    return _local_gaussians(None, 0.03, "cuda")["pivot"]

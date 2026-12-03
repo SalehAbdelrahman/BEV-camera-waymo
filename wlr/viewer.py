@@ -16,7 +16,7 @@ import viser.transforms as vtf
 from . import CAMERAS
 from .dataset import SegmentDataset
 from .densify import lidar_frame_gaussians
-from .ego import load_parts
+from .ego import _rot_y, load_parts, wheel_angle
 from .gaussians import SplatStyle, covariances
 from .geometry import box_corners, transform
 from .player import SegmentPlayer
@@ -71,12 +71,20 @@ class Viewer:
                 if self._recon is not None and now - self._last_client_render.get(client.client_id, 0) > 0.05:
                     self._render_client(client)
 
-        # Ego vehicle: mesh parts sent once under one frame; each update only moves the frame.
+        # Ego vehicle: mesh parts sent once under one frame; each update only moves the frame (and
+        # spins the wheel sub-frames).
         self.ego = self.server.scene.add_frame("/ego_model", show_axes=False)
+        self.ego_wheels = {}
         for i, part in enumerate(load_parts(ego_model)):
-            self.server.scene.add_mesh_simple(f"/ego_model/{i:02d}_{part.name}", part.mesh.vertices.astype(np.float32),
+            parent, V = "/ego_model", part.mesh.vertices
+            if part.pivot is not None:
+                if part.pivot not in self.ego_wheels:
+                    self.ego_wheels[part.pivot] = self.server.scene.add_frame(
+                        f"/ego_model/wheel{len(self.ego_wheels)}", show_axes=False, position=part.pivot)
+                parent, V = self.ego_wheels[part.pivot].name, V - np.array(part.pivot)
+            self.server.scene.add_mesh_simple(f"{parent}/{i:02d}_{part.name}", V.astype(np.float32),
                                               part.mesh.faces.astype(np.uint32), color=part.color,
-                                              flat_shading=False)
+                                              flat_shading=False, side="double")  # end caps are fans
 
         # Full driven path, drawn once.
         path = ds.T_vehicle_to_world[:, :3, 3] + [0, 0, 0.05]
@@ -148,8 +156,21 @@ class Viewer:
 
     # ---- scene -----------------------------------------------------------------------
     def _update_scene(self):
-        scene = self.server.scene
         f = self.player.frame()
+        # The reconstruction step (depth model + surfels, 50-350 ms) runs BEFORE anything moves, then
+        # the car, frusta, boxes and follow camera change in one atomic batch and the background is
+        # rendered from the new camera right after. Moving the car first left it running ahead of a
+        # stale reconstruction for the whole step.
+        self._step_recon(f)
+        with self.server.atomic():
+            self._update_objects(f)
+            self._follow(f.T_vehicle_to_world)
+        self._show_recon()
+        if self.sl_frame.value != f.index:
+            self.sl_frame.value = f.index
+
+    def _update_objects(self, f):
+        scene = self.server.scene
         T = f.T_vehicle_to_world
 
         for c, cv in f.cams.items():
@@ -163,6 +184,9 @@ class Viewer:
                 visible=self.cb_frusta.value)
 
         self.ego.position, self.ego.wxyz, self.ego.visible = T[:3, 3], wxyz(T[:3, :3]), self.cb_ego.value
+        q = wxyz(_rot_y(wheel_angle(self.ds.T_vehicle_to_world, f.index)))
+        for h in self.ego_wheels.values():
+            h.wxyz = q
         if self.cb_egobox.value:
             scene.add_line_segments("/ego/body", box_segments([EGO_BOX], T), colors=(255, 255, 255), thickness=0.08)
         else:
@@ -196,10 +220,6 @@ class Viewer:
         else:
             scene.remove_by_name("/lidar")
 
-        self._follow(T)        # move client cameras first, so the reconstruction renders from the new pose
-        self._update_recon(f)
-        if self.sl_frame.value != f.index:
-            self.sl_frame.value = f.index
         speed = np.linalg.norm(self.ds.T_vehicle_to_world[min(f.index + 1, len(self.ds) - 1), :3, 3]
                                - T[:3, 3]) / 0.1
         self.md.content = (f"**frame** {f.index}/{len(self.ds) - 1} &nbsp; "
@@ -208,14 +228,9 @@ class Viewer:
                            f"**objects** {len(f.boxes)}")
 
     # ---- reconstruction (rendered server-side with gsplat, shown as the scene background) ----
-    def _update_recon(self, f):
+    def _step_recon(self, f):
         name = self.dd_recon.value
         if name == "off":
-            if self._recon is not None:
-                self._recon = None
-                for client in self.server.get_clients().values():
-                    client.scene.set_background_image(None)
-                self.md_recon.content = ""
             return
         if name not in self._recs:
             self.md_recon.content = f"loading **{name}** ..."
@@ -228,6 +243,15 @@ class Viewer:
             self.md_recon.content = (f"**{name}** depth {t['depth_ms']:.0f} ms, build {t['build_ms']:.0f} ms  \n"
                                      f"{t['n_gaussians'] / 1e6:.2f} M Gaussians in window "
                                      f"({t['frame_gaussians'] / 1e3:.0f} k this frame)")
+
+    def _show_recon(self):
+        if self.dd_recon.value == "off":
+            if self._recon is not None:
+                self._recon = None
+                for client in self.server.get_clients().values():
+                    client.scene.set_background_image(None)
+                self.md_recon.content = ""
+            return
         for client in self.server.get_clients().values():
             self._render_client(client)
 
