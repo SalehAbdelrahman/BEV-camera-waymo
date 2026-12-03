@@ -6,7 +6,7 @@ from .geometry import inv_T
 
 # Offsets in the vehicle frame (x forward, y left, z up; origin on the ground at the rear axle).
 VIEWS = {
-    "chase": dict(eye=(-14.0, 0.0, 7.0), target=(12.0, 0.0, 0.0)),
+    "chase": dict(eye=(-13.0, 0.0, 9.5), target=(10.0, 0.0, 0.0)),   # ~22 deg down
     "low chase": dict(eye=(-8.0, 0.0, 3.0), target=(15.0, 0.0, 1.0)),
     "top-down": dict(eye=(6.0, 0.0, 55.0), target=(8.0, 0.0, 0.0)),
 }

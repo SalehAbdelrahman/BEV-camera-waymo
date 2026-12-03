@@ -63,7 +63,8 @@ def make_frame(i, x=0.0):
 
 
 def test_window_eviction_reset_and_radius():
-    rec = Reconstructor(FakeSource(), window=3, radius=1e9, max_range=70.0, fuse=False, align=False)
+    rec = Reconstructor(FakeSource(), window=3, radius=1e9, max_range=70.0, fuse=False, align=False,
+                        persist=False)
     sizes = [len(rec.step(make_frame(i))["means"]) for i in range(5)]
     assert sizes[1] == 2 * sizes[0] and sizes[2] == 3 * sizes[0]
     assert sizes[3] == sizes[4] == 3 * sizes[0]        # capped at the window size
@@ -74,6 +75,23 @@ def test_window_eviction_reset_and_radius():
     ego = torch.zeros(2, device="cuda")
     assert (g["means"][:, :2] - ego).norm(dim=1).max() < 10.0
     assert g["means"][:, 2].abs().max() < 0.05         # ground ends up at z = 0 in world
+
+
+
+def test_persistent_map_keeps_what_left_the_window_and_survives_seeks():
+    rec = Reconstructor(FakeSource(), window=3, fuse=False)
+    sizes = [len(rec.step(make_frame(i, x=5.0 * i))["means"]) for i in range(5)]
+    n1 = sizes[0]
+    assert sizes == [n1 * (i + 1) for i in range(5)]           # nothing dropped
+    assert len(rec.frames) == 3 and len(rec.map["means"]) == 2 * n1
+    assert len(rec.step(make_frame(1, x=5.0))["means"]) == 6 * n1   # seek: map kept, frames folded in
+    assert len(rec.frames) == 1
+
+
+def test_persistent_map_does_not_stack_a_revisited_surface():
+    rec = Reconstructor(FakeSource(), window=3, keep_recent=2)
+    sizes = [len(rec.step(make_frame(i))["means"]) for i in range(8)]   # same pose every frame
+    assert sizes[-1] == sizes[-2] == 2 * sizes[0]               # old copies carved, map included
 
 
 KR = np.array([[1000.0, 0, 240], [0, 1000.0, 30], [0, 0, 1]])   # realistic focal (Waymo 1/2 res)

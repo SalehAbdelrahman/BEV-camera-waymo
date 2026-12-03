@@ -192,11 +192,17 @@ def window_scale(means: torch.Tensor, depth: torch.Tensor, K: np.ndarray, T: np.
 
 
 class Reconstructor:
-    def __init__(self, source, style: SplatStyle = SplatStyle(), window: int = 30, radius: float = 60.0,
-                 max_range: float = 70.0, mask_dynamic: bool = True, edge_ratio: float | None = 1.2,
+    def __init__(self, source, style: SplatStyle = SplatStyle(), window: int = 30, radius: float | None = None,
+                 persist: bool = True, max_range: float = 70.0, mask_dynamic: bool = True, edge_ratio: float | None = 1.2,
                  color: str = "levels", fuse: bool = True, carve_tol: float = 0.2, keep_recent: int = 3,
                  align: bool = False, align_strength: float = 0.7, align_clamp=(0.85, 1.18)):
-        """edge_ratio: drop depth-edge pixels (see edge_mask); None disables. Applied to camera-only
+        """window: frames kept individually (the newest keep_recent of them blend on revisits).
+        persist: frames leaving the window are merged into a persistent map instead of dropped, like
+            the viewer's lidar trail, so everything the cameras have seen stays (the area behind the
+            car included). The map is carved like the window: a surface seen again replaces its old
+            copy, so revisits don't stack. A seek keeps the map (the static world is still valid).
+        radius: only return Gaussians within this distance (m) of the car; None returns everything.
+        edge_ratio: drop depth-edge pixels (see edge_mask); None disables. Applied to camera-only
         sources (lidar depth is already edge-aware).
         color: "raw" | "levels" (GPU, default) | "clahe" (OpenCV). Cosmetic only.
         fuse: before adding a frame, carve window Gaussians against the surface the current cameras
@@ -217,19 +223,32 @@ class Reconstructor:
         self.last_depth = None
         self.window, self.radius, self.max_range = window, radius, max_range
         self.mask_dynamic = mask_dynamic
-        self.frames: deque = deque(maxlen=window)  # static Gaussians per frame
+        self.persist = persist
+        self.frames: deque = deque()               # static Gaussians per recent frame, oldest first
+        self.map = None                            # persist: everything older than the window, merged
         self.dynamic = None                        # moving objects: current frame only
         self.last_index = None
         self.timing = {}
 
-    def reset(self):
-        self.frames.clear()
+    def reset(self, keep_map: bool = False):
+        """Forget the recent frames (they are no longer adjacent after a seek). With keep_map they are
+        folded into the persistent map first."""
+        if keep_map and self.persist:
+            self._to_map(len(self.frames))
+        else:
+            self.frames.clear()
+            self.map = None
         self.dynamic, self.last_index = None, None
+
+    def _to_map(self, n: int):
+        old = [self.frames.popleft() for _ in range(n)]
+        if old:
+            self.map = concat(([self.map] if self.map is not None else []) + old)
 
     @torch.no_grad()
     def step(self, f) -> dict:
         if self.last_index is not None and not (0 < f.index - self.last_index <= self.window):
-            self.reset()                            # seek or loop: old frames no longer adjacent
+            self.reset(keep_map=True)               # seek or loop: old frames no longer adjacent
         self.last_index = f.index
         t0 = time.perf_counter()
         batch = self.source(f)
@@ -241,7 +260,9 @@ class Reconstructor:
         if self.edge_ratio and self.source.camera_only:
             depth = torch.where(edge_mask(depth, max_ratio=self.edge_ratio), torch.zeros_like(depth), depth)
         B, H, W = depth.shape
-        self.frames = deque([g for g in self.frames if len(g["means"])], maxlen=self.window)
+        self.frames = deque(g for g in self.frames if len(g["means"]))
+        # the map is carved like a frame older than the whole window
+        chunks = ([self.map] if self.map is not None and len(self.map["means"]) else []) + list(self.frames)
 
         scale, n_carved = 1.0, 0
         if self.frames and self.align and self.source.camera_only:
@@ -250,23 +271,26 @@ class Reconstructor:
                 scale = min(max(s_raw, self.align_clamp[0]), self.align_clamp[1]) ** self.align_strength
                 depth = depth * scale
 
-        if self.frames and self.fuse:
+        if chunks and self.fuse:
             ref = depth.clone()
             ref = torch.where(far & (ref == 0), torch.full_like(ref, self.max_range), ref)
             if batch.sky is not None:
                 ref = torch.where(batch.sky, torch.full_like(ref, float("inf")), ref)
             # one pass over the whole window, then split back into frames (oldest first)
-            sizes = [len(g["means"]) for g in self.frames]
-            age = torch.repeat_interleave(torch.arange(len(sizes), 0, -1, device=depth.device),
+            sizes = [len(g["means"]) for g in chunks]
+            ages = list(range(len(self.frames), 0, -1))
+            if len(chunks) > len(self.frames):
+                ages = [max(len(self.frames) + 1, self.keep_recent)] + ages
+            age = torch.repeat_interleave(torch.as_tensor(ages, device=depth.device),
                                           torch.as_tensor(sizes, device=depth.device))
-            front, on = carve_mask(torch.cat([g["means"] for g in self.frames]), ref, batch.K, batch.T,
+            front, on = carve_mask(torch.cat([g["means"] for g in chunks]), ref, batch.K, batch.T,
                                    self.carve_tol)
             keep = ~(front | (on & (age >= self.keep_recent)))
             n_carved = int((~keep).sum())
-            kept = []
-            for g, kp in zip(self.frames, keep.split(sizes)):
-                kept.append({k: v[kp] for k, v in g.items()})
-            self.frames = deque(kept, maxlen=self.window)
+            kept = [{k: v[kp] for k, v in g.items()} for g, kp in zip(chunks, keep.split(sizes))]
+            if len(chunks) > len(self.frames):
+                self.map = kept.pop(0)
+            self.frames = deque(kept)
 
         rgb = batch.rgb
         if self.color == "levels":
@@ -279,14 +303,23 @@ class Reconstructor:
             self.dynamic = {k: v[dyn] for k, v in g.items()}
             g = {k: v[~dyn] for k, v in g.items()}
         self.frames.append(g)
+        if len(self.frames) > self.window:
+            if self.persist:
+                self._to_map(len(self.frames) - self.window)
+            else:
+                while len(self.frames) > self.window:
+                    self.frames.popleft()
         self.last_depth, self.last_batch = depth, batch
-        out = concat(list(self.frames) + ([self.dynamic] if self.dynamic is not None else []))
-        ego = torch.as_tensor(f.T_vehicle_to_world[:3, 3], dtype=torch.float32, device=out["means"].device)
-        keep = (out["means"][:, :2] - ego[:2]).norm(dim=1) < self.radius
-        out = {k: v[keep] for k, v in out.items()}
+        out = concat(([self.map] if self.map is not None else []) + list(self.frames)
+                     + ([self.dynamic] if self.dynamic is not None else []))
+        if self.radius is not None:
+            ego = torch.as_tensor(f.T_vehicle_to_world[:3, 3], dtype=torch.float32, device=out["means"].device)
+            near = (out["means"][:, :2] - ego[:2]).norm(dim=1) < self.radius
+            out = {k: v[near] for k, v in out.items()}
         torch.cuda.synchronize()
         t2 = time.perf_counter()
         self.timing = {"depth_ms": (t1 - t0) * 1000, "build_ms": (t2 - t1) * 1000,
-                       "n_gaussians": int(keep.sum()), "frame_gaussians": int(len(g["means"])),
+                       "n_gaussians": int(len(out["means"])), "frame_gaussians": int(len(g["means"])),
+                       "map_gaussians": int(len(self.map["means"])) if self.map is not None else 0,
                        "scale": scale, "carved": n_carved}
         return out

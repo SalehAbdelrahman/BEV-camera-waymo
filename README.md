@@ -272,6 +272,12 @@ Held-out segment B (`10017090168044687777`):
 - **Edge filter** (`edge_mask`): drops pixels whose 5×5 neighbourhood spans a depth ratio above 1.2. These are the soft depth ramps networks predict across object outlines, and they rendered as spray along camera rays around trees. Sloping ground stays under the threshold out to ~100 m at f ≈ 1030 px.
 - **Pixel-centre fix:** `gaussians_from_depth` used to place stride-subsampled samples half a stride off, up to 1.5 px at stride 4.
 
+**Persistent map (default):** frames that leave the 30-frame window are merged into a map instead of being dropped, the same idea as the viewer's lidar trail. The area behind and beside the car, which the forward-facing cameras never see live, stays filled with what they saw earlier. The map is carved like the window: when the cameras see a surface again, its old copy is removed. A seek keeps the map, because the static world is still valid. `Reconstructor(persist=False, radius=60)` restores the old rolling window.
+
+Over segment A with `metric3d-vit-s-fast`, the map grows to 2.9 M Gaussians (4.2 M with the window) by the last frame. Build time rises from 70 to 101 ms per frame, a 960×540 render stays at ~7 ms, and peak VRAM is 1.7 GB. Carving removes ~110 k stale copies per frame.
+
+Known artefact: thin sky-coloured slivers at kerb and roof edges now persist until the area is seen again, where the old window dropped them after 30 frames.
+
 **Things that didn't work:**
 
 - **Padding the side cameras** to the front size so Depth Anything V2 runs one batch saved ~25 ms but nearly doubled their AbsRel (0.19 → 0.34).
@@ -283,6 +289,19 @@ Held-out segment B (`10017090168044687777`):
 - **Trees fan out and some façades lean,** worse on segment B. Each frame's depth of the same object differs a little, and the 10-frame window keeps every copy. Fixing it needs consistency checks or fusion across frames, not better single-frame depth.
 - **Overcast sky** on segment B is sometimes missed by the sky mask, leaving white sheets with dav2-small.
 - **Earlier renders kept for comparison:** `out/recon_*_105263_*_v1.*` were made before the faster sky mask; they look the same. The very first render, before the sky and edge fixes, was overwritten.
+
+## Ego vehicle model
+
+[wlr/ego.py](wlr/ego.py) builds a procedural Waymo-style Jaguar I-PACE in code, using reference renders for its shapes and colours. The 2019 dataset was recorded with Chrysler Pacificas, so this is a stand-in for the look, not the recording vehicle.
+
+- **Body:** lofted cross-sections, about 4.65 m long with a 2.99 m wheelbase, a fastback roof and closed wheel wells.
+- **Details:** dark glasshouse, white C-pillar, door stripe, grille, lights, spoked wheels that roll with distance driven, and mirrors.
+- **Sensors:** roof platform with the lidar dome over the dataset's camera mounts (z ≈ 2.1 m), plus perimeter pods.
+- **Viewer:** shown as meshes under one moving frame; *Layers → Ego vehicle model*. The old box is *Ego bounding box*.
+- **Videos:** turned into ~430 k flat surfels with car-relative shading baked into their colours, rendered by gsplat together with the scene so occlusion is correct. Costs ~7 ms per frame to move into place.
+- **Your own model:** `--ego-model file.glb` (also gltf/obj/ply/stl/off) in the viewer, `render_recon` and `render_chase`. The file is scaled to the same footprint. `--no-ego` hides the car.
+
+**Viewer sync:** each update runs the reconstruction step first. Then the car, frusta, boxes and follow camera move in one batch, and the background is rendered from the new camera. Before this, the car ran ahead of a stale reconstruction for the whole depth+build step.
 
 ## Notes from the Waymo tooling
 
