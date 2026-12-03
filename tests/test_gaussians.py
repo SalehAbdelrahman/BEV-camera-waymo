@@ -82,3 +82,49 @@ def test_footprint_mode_is_isotropic_and_grows_with_depth():
     assert np.allclose(s[:, 0], s[:, 1]) and np.allclose(s[:, 0], s[:, 2])
     z = g["means"][:, 2].cpu().numpy()
     assert np.corrcoef(z, s[:, 0])[0, 1] > 0.99
+
+
+# ---- block pooling ---------------------------------------------------------------------------
+def _ground(H=96, W=128, f=100.0, h_cam=2.0, noise=0.0, seed=0):
+    """Camera looking horizontally (OpenCV axes) at a flat ground 2 m below: depth per pixel."""
+    K = np.array([[f, 0, W / 2], [0, f, -20.0], [0, 0, 1.0]])         # horizon 20 px above the image
+    v = np.arange(H)[:, None] + np.zeros((1, W))
+    D = h_cam * f / (v - K[1, 2])                                     # ray hits y = +h_cam
+    rng = np.random.default_rng(seed)
+    D = D * (1 + noise * rng.standard_normal(D.shape))
+    return D.astype(np.float32), K
+
+
+def _normals_up_angle(g):
+    import torch
+    R = torch.zeros(len(g["quats"]), 3, 3, device=g["quats"].device)
+    w, x, y, z = g["quats"].T
+    nz = torch.stack([2 * (x * z + w * y), 2 * (y * z - w * x), 1 - 2 * (x * x + y * y)], 1)   # 3rd column
+    cosang = nz[:, 1].abs()                                          # ground normal = camera y axis
+    return torch.rad2deg(torch.acos(cosang.clamp(max=1))).cpu().numpy()
+
+
+def test_pooling_keeps_planes_exact():
+    D, K = _ground()
+    rgb = np.full(D.shape + (3,), 128, np.uint8)
+    g = gaussians_from_depth(D, rgb, K, np.eye(4), SplatStyle(), stride=4, pool=True)
+    assert np.abs(g["means"][:, 1].cpu().numpy() - 2.0).max() < 1e-3      # every sample on the ground
+
+
+def test_pooling_straightens_noisy_surfel_normals():
+    D, K = _ground(noise=0.02)
+    rgb = np.full(D.shape + (3,), 128, np.uint8)
+    raw = gaussians_from_depth(D, rgb, K, np.eye(4), SplatStyle(), stride=4, pool=False)
+    pooled = gaussians_from_depth(D, rgb, K, np.eye(4), SplatStyle(), stride=4, pool=True)
+    a_raw, a_pool = np.median(_normals_up_angle(raw)), np.median(_normals_up_angle(pooled))
+    assert a_pool < 0.5 * a_raw, (a_raw, a_pool)
+
+
+def test_pooling_does_not_blend_across_a_depth_edge():
+    D = np.full((32, 32), 10.0, np.float32)
+    D[:, 14:] = 20.0                                                  # edge inside a 4x4 block column
+    K = np.array([[50.0, 0, 16], [0, 50.0, 16], [0, 0, 1]])
+    rgb = np.full(D.shape + (3,), 128, np.uint8)
+    g = gaussians_from_depth(D, rgb, K, np.eye(4), SplatStyle(), stride=4, pool=True)
+    z = g["means"][:, 2].cpu().numpy()
+    assert np.all((np.abs(z - 10) < 1e-3) | (np.abs(z - 20) < 1e-3))   # no in-between depths

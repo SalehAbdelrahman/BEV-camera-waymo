@@ -118,6 +118,13 @@ How `surfel` works:
 
 Rendering uses gsplat's anti-aliased mode, so splats smaller than a pixel fade instead of sparkling.
 
+**Block averaging** (`pool=True`, default): with stride > 1, each sample is the edge-aware average of its stride×stride block, not a single pixel.
+- Inverse depth is averaged at the centroid of the valid pixels, which is exact on planes.
+- Colour is averaged over the same pixels.
+- A block that doesn't fit a plane to within 8% keeps its centre pixel, so depth edges are never blended.
+
+Measured as road-surfel normal tilt over 20 frames, it helps densified lidar: the median drops 3.1°→2.7° (A) and 5.2°→4.4° (B), and surfels tilted more than 10° on B drop from 23% to 16%. Camera-only depth is already smooth (Metric3D 1.8° on A), so its geometry doesn't change. Colour is less aliased for every source. It costs ~4 ms per frame. Comparison: `out/alignment/pooling_compare.jpg`.
+
 **Densifying lidar** ([wlr/densify.py](wlr/densify.py)):
 - Gaps between rings are filled by linear interpolation of **inverse depth**, which is exact on planes.
 - Fills only happen between returns on the same surface, at most 31 px apart.

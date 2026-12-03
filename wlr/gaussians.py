@@ -129,10 +129,61 @@ def _pick_side(P, invd, valid, dim, planar_tol, jump_rel):
     return vec, ok
 
 
+def _pool_blocks(D: torch.Tensor, C: torch.Tensor, s: int, tol: float):
+    """Average each s x s block of depth into one sample, without smearing across depth edges.
+
+    Inverse depth is linear in pixel coordinates on any plane, so a least-squares plane fit of a
+    block's valid pixels gives the exact value at their centroid: the mean inverse depth, placed
+    at the mean pixel position. Pixel-level noise averages out (the surfel normals come from
+    differences of neighbouring samples, which amplify it) and planes stay exact.
+    A block whose pixels deviate from that plane by more than tol * mean inverse depth spans a
+    depth edge; it keeps its centre pixel instead (the unpooled behaviour), so foreground and
+    background are never blended. Blocks with fewer than half their pixels valid do the same.
+    Colour is averaged over the same pixels.
+
+    D [B,H,W], C [B,H,W,3] -> depth [B,h,w], colour [B,h,w,3], u [B,h,w], v [B,h,w] (pixel coords
+    of each sample, OpenCV convention: pixel j is centred at coordinate j)."""
+    B, H, W = D.shape
+    h, w = -(-H // s), -(-W // s)
+    D = torch.nn.functional.pad(D, (0, w * s - W, 0, h * s - H))
+    C = torch.nn.functional.pad(C, (0, 0, 0, w * s - W, 0, h * s - H))
+    blk = lambda t: t.reshape(B, h, s, w, s, *t.shape[3:]).transpose(2, 3).reshape(B, h, w, s * s, *t.shape[3:])
+    Db, Cb = blk(D), blk(C)
+    ok = Db > 0
+    n = ok.sum(-1).clamp_min(1)
+    okf = ok.float()
+    inv = torch.where(ok, 1.0 / Db.clamp_min(1e-3), torch.zeros_like(Db))
+    off = torch.arange(s, device=D.device, dtype=torch.float32)
+    du = off.repeat(s)                      # offsets inside the block, row-major (dy, dx)
+    dv = off.repeat_interleave(s)
+    mu = (okf * du).sum(-1) / n
+    mv = (okf * dv).sum(-1) / n
+    mi = inv.sum(-1) / n
+    # plane fit (in inverse depth) about the centroid: slopes from the 2x2 normal equations
+    xu, xv = (du - mu[..., None]) * okf, (dv - mv[..., None]) * okf
+    ri = (inv - mi[..., None]) * okf
+    a, b, c = (xu * xu).sum(-1), (xu * xv).sum(-1), (xv * xv).sum(-1)
+    pu, pv = (xu * ri).sum(-1), (xv * ri).sum(-1)
+    det = (a * c - b * b).clamp_min(1e-6)
+    gu, gv = (c * pu - b * pv) / det, (a * pv - b * pu) / det
+    resid = (ri - gu[..., None] * xu - gv[..., None] * xv).abs() * okf
+    pooled = (n * 2 >= s * s) & (resid.amax(-1) <= tol * mi)
+    # fallback: the block's centre pixel, as without pooling
+    k = (s // 2) * s + s // 2
+    d_c, c_c = Db[..., k], Cb[..., k, :]
+    depth = torch.where(pooled, 1.0 / mi.clamp_min(1e-6), d_c)
+    colour = torch.where(pooled[..., None], (Cb * okf[..., None]).sum(-2) / n[..., None], c_c)
+    jj = torch.arange(w, device=D.device, dtype=torch.float32)[None, None, :] * s
+    ii = torch.arange(h, device=D.device, dtype=torch.float32)[None, :, None] * s
+    u = jj + torch.where(pooled, mu, torch.full_like(mu, float(s // 2)))
+    v = ii + torch.where(pooled, mv, torch.full_like(mv, float(s // 2)))
+    return depth, colour, u, v
+
+
 @torch.no_grad()
 def gaussians_from_depth(depth, rgb, K, T_cam_to_world, style: SplatStyle = SplatStyle(),
                          stride: int = 1, planar_tol: float = 0.25, jump_rel: float = 0.08,
-                         device: str = "cuda") -> dict:
+                         pool: bool = True, device: str = "cuda") -> dict:
     """Depth images (0 = unknown) + colour images of the SAME size -> Gaussians in world frame.
 
     Batched over cameras: depth [B,H,W] (or [H,W]), rgb [B,H,W,3] uint8 or float 0..1,
@@ -142,6 +193,9 @@ def gaussians_from_depth(depth, rgb, K, T_cam_to_world, style: SplatStyle = Spla
     depth*stride/f | "surfel" plane-corrected discs spanning the vectors to neighbouring pixels
     (no gaps between neighbours, flat along the local normal). Pixels at depth discontinuities
     fall back to camera-facing footprint discs so foreground never smears into background.
+
+    pool (stride > 1): each sample is the edge-aware average of its stride x stride block
+    (_pool_blocks) instead of one pixel, so per-pixel depth noise doesn't tilt the surfels.
     """
     t = lambda a: torch.as_tensor(np.ascontiguousarray(a) if isinstance(a, np.ndarray) else a,
                                   device=device).float()
@@ -150,11 +204,15 @@ def gaussians_from_depth(depth, rgb, K, T_cam_to_world, style: SplatStyle = Spla
         D, C, Kt, Tt = D[None], C[None], Kt[None], Tt[None]
     if C.max() > 1.5:
         C = C / 255.0
-    D, C = D[:, ::stride, ::stride], C[:, ::stride, ::stride]
+    if pool and stride > 1:
+        # average each stride x stride block (inverse depth, edge-aware) instead of keeping one pixel
+        D, C, u, v = _pool_blocks(D, C, stride, tol=jump_rel)
+    else:
+        D, C = D[:, ::stride, ::stride], C[:, ::stride, ::stride]
+        # D[::stride] keeps pixel j*stride, whose centre is at coordinate j*stride (OpenCV convention)
+        v = (torch.arange(D.shape[1], device=device) * stride).float()[None, :, None]
+        u = (torch.arange(D.shape[2], device=device) * stride).float()[None, None, :]
     B, h, w = D.shape
-    # D[::stride] keeps pixel j*stride, whose centre is at coordinate j*stride (OpenCV convention)
-    v = (torch.arange(h, device=device) * stride).float()[None, :, None]
-    u = (torch.arange(w, device=device) * stride).float()[None, None, :]
     fx, fy = Kt[:, 0, 0, None, None], Kt[:, 1, 1, None, None]
     cx, cy = Kt[:, 0, 2, None, None], Kt[:, 1, 2, None, None]
     valid = D > 0
