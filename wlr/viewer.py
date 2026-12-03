@@ -2,7 +2,7 @@
 
     python -m wlr.viewer --segment data/<segment>      # then open http://localhost:8080
 
-Layers: camera frusta with live images, ego car, driven path, labelled boxes (moving = red),
+Layers: camera frusta with live images, ego vehicle model (procedural Waymo I-PACE, wlr/ego.py), driven path, labelled boxes (moving = red),
 lidar (debug only; coloured from the images). Milestone 3 adds the reconstruction layer.
 """
 import argparse
@@ -16,6 +16,7 @@ import viser.transforms as vtf
 from . import CAMERAS
 from .dataset import SegmentDataset
 from .densify import lidar_frame_gaussians
+from .ego import load_parts
 from .gaussians import SplatStyle, covariances
 from .geometry import box_corners, transform
 from .player import SegmentPlayer
@@ -44,7 +45,7 @@ def box_segments(boxes, T: np.ndarray) -> np.ndarray:
 
 
 class Viewer:
-    def __init__(self, ds: SegmentDataset, port: int = 8080, thumb_width: int = 320):
+    def __init__(self, ds: SegmentDataset, port: int = 8080, thumb_width: int = 320, ego_model: str | None = None):
         self.ds = ds
         self.player = SegmentPlayer(ds)
         self.thumb_w = thumb_width
@@ -70,6 +71,13 @@ class Viewer:
                 if self._recon is not None and now - self._last_client_render.get(client.client_id, 0) > 0.05:
                     self._render_client(client)
 
+        # Ego vehicle: mesh parts sent once under one frame; each update only moves the frame.
+        self.ego = self.server.scene.add_frame("/ego_model", show_axes=False)
+        for i, part in enumerate(load_parts(ego_model)):
+            self.server.scene.add_mesh_simple(f"/ego_model/{i:02d}_{part.name}", part.mesh.vertices.astype(np.float32),
+                                              part.mesh.faces.astype(np.uint32), color=part.color,
+                                              flat_shading=False)
+
         # Full driven path, drawn once.
         path = ds.T_vehicle_to_world[:, :3, 3] + [0, 0, 0.05]
         self.server.scene.add_line_segments("/path", np.stack([path[:-1], path[1:]], 1),
@@ -87,6 +95,8 @@ class Viewer:
         with gui.add_folder("Camera"):
             self.dd_view = gui.add_dropdown("Follow", (*VIEWS.keys(), "free"), initial_value="chase")
         with gui.add_folder("Layers"):
+            self.cb_ego = gui.add_checkbox("Ego vehicle model", True)
+            self.cb_egobox = gui.add_checkbox("Ego bounding box", False)
             self.cb_frusta = gui.add_checkbox("Camera frusta + images", True)
             self.cb_lidar = gui.add_checkbox("Lidar (debug)", True)
             self.cb_boxes = gui.add_checkbox("Labelled boxes", True)
@@ -131,7 +141,7 @@ class Viewer:
         def _(_):
             self.player.loop = self.cb_loop.value
 
-        for cb in (self.dd_recon, self.sl_rw, self.cb_dyn,
+        for cb in (self.dd_recon, self.sl_rw, self.cb_dyn, self.cb_ego, self.cb_egobox,
                    self.cb_frusta, self.cb_lidar, self.cb_boxes, self.cb_trail, self.dd_view,
                    self.dd_style, self.sl_scale, self.sl_max, self.sl_thick, self.sl_stride):
             cb.on_update(lambda _: setattr(self, "_dirty", True))
@@ -152,8 +162,11 @@ class Viewer:
                 wxyz=wxyz(cv.T_cam_to_world[:3, :3]), position=cv.T_cam_to_world[:3, 3],
                 visible=self.cb_frusta.value)
 
-        ego = box_segments([EGO_BOX], T)
-        scene.add_line_segments("/ego/body", ego, colors=(255, 255, 255), thickness=0.08)
+        self.ego.position, self.ego.wxyz, self.ego.visible = T[:3, 3], wxyz(T[:3, :3]), self.cb_ego.value
+        if self.cb_egobox.value:
+            scene.add_line_segments("/ego/body", box_segments([EGO_BOX], T), colors=(255, 255, 255), thickness=0.08)
+        else:
+            scene.remove_by_name("/ego/body")
 
         if self.cb_boxes.value:
             moving = [b["box"] for b in f.boxes if np.hypot(*b["speed"]) >= 0.5]
@@ -274,9 +287,11 @@ def main():
     ap.add_argument("--downscale", type=int, default=2)
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--autoplay", action="store_true")
+    ap.add_argument("--ego-model", default=None, help="mesh file (glb/gltf/obj/ply/stl) instead of the procedural car")
     ap.add_argument("--max-seconds", type=float, default=None, help="exit after N s (smoke tests)")
     a = ap.parse_args()
-    v = Viewer(SegmentDataset(a.segment, downscale=a.downscale, cameras=a.cameras), port=a.port)
+    v = Viewer(SegmentDataset(a.segment, downscale=a.downscale, cameras=a.cameras), port=a.port,
+               ego_model=a.ego_model)
     print(f"viewer at http://localhost:{a.port}")
     v.run(a.max_seconds, autoplay=a.autoplay)
 

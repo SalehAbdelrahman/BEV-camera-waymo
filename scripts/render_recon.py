@@ -20,6 +20,7 @@ from wlr import CAMERAS
 from wlr.dataset import SegmentDataset
 from wlr.gaussians import SplatStyle
 from wlr.recon import Reconstructor, make_source
+from wlr.ego import with_ego
 from wlr.render import intrinsics, look_at, render, view_points
 
 
@@ -41,6 +42,8 @@ def main():
     ap.add_argument("--no-dynamic-mask", action="store_true")
     ap.add_argument("--frames", default=None, help="start:stop, e.g. 0:80")
     ap.add_argument("--out-dir", default="out")
+    ap.add_argument("--no-ego", action="store_true", help="hide the ego vehicle model")
+    ap.add_argument("--ego-model", default=None, help="mesh file (glb/obj/...) instead of the procedural car")
     a = ap.parse_args()
     W, H = map(int, a.size.split("x"))
     K = intrinsics(W, H, 60)
@@ -70,6 +73,8 @@ def main():
         tiles = []
         for s, rec in recs.items():
             g = rec.step(f)
+            if not a.no_ego:
+                g = with_ego(g, f.T_vehicle_to_world, a.ego_model)
             ev = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
             ev[0].record()
             img = render(g, C, K, W, H)

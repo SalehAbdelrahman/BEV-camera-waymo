@@ -23,6 +23,7 @@ from wlr.dataset import SegmentDataset
 from wlr.densify import lidar_frame_gaussians
 from wlr.player import SegmentPlayer
 from wlr.gaussians import SplatStyle, build_gaussians, concat
+from wlr.ego import with_ego
 from wlr.render import intrinsics, look_at, render, view_points
 
 
@@ -39,6 +40,8 @@ def main():
     ap.add_argument("--max-size", type=float, default=SplatStyle.max_size)
     ap.add_argument("--no-aa", action="store_true", help="disable anti-aliased rasterisation")
     ap.add_argument("--out-dir", default="out")
+    ap.add_argument("--no-ego", action="store_true", help="hide the ego vehicle model")
+    ap.add_argument("--ego-model", default=None, help="mesh file (glb/obj/...) instead of the procedural car")
     a = ap.parse_args()
     for mode in (["points", "footprint", "surfel"] if a.all else [a.mode]):
         run(a, mode)
@@ -68,7 +71,10 @@ def run(a, mode):
         else:
             window.append(build_gaussians(*ds.lidar_world(f, max_points=40000, seed=f.index), style))
         eye, target = view_points(f.T_vehicle_to_world, a.view)
-        img = render(concat(list(window)), look_at(eye, target), K, W, H, antialiased=aa)
+        g = concat(list(window))
+        if not a.no_ego:
+            g = with_ego(g, f.T_vehicle_to_world, a.ego_model)
+        img = render(g, look_at(eye, target), K, W, H, antialiased=aa)
         lat.append(time.perf_counter() - t0)
         cv2.putText(img, f"{mode}  frame {f.index}", (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
         vw.write(cv2.cvtColor(img, cv2.COLOR_RGB2BGR))
