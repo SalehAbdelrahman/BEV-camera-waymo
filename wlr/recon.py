@@ -99,7 +99,12 @@ class MonoSource:
 
 
 def make_source(name: str, ds=None, **kw):
-    return LidarSource(ds) if name == "lidar" else MonoSource(name, **kw)
+    if name == "lidar":
+        return LidarSource(ds)
+    if name == "stereo":
+        from .stereo import MotionStereo
+        return MotionStereo(**kw)
+    return MonoSource(name, **kw)
 
 
 def edge_mask(depth: torch.Tensor, k: int = 5, max_ratio: float = 1.2) -> torch.Tensor:

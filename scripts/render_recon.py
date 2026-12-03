@@ -26,22 +26,20 @@ from wlr.gaussians import SplatStyle
 from wlr.recon import Reconstructor, make_source
 from wlr.ego import wheel_angle, with_ego
 from wlr.render import intrinsics, look_at, render, view_points
-from wlr.video import VideoWriter
+from wlr.video import VideoWriter, outlined_text
 
 
 def label(img, text):
     k = img.shape[1] / 640                                 # font scales with the frame width
-    org = (int(10 * k), int(26 * k))
-    cv2.putText(img, text, org, cv2.FONT_HERSHEY_SIMPLEX, 0.7 * k, (0, 0, 0), max(2, int(4 * k)), cv2.LINE_AA)
-    cv2.putText(img, text, org, cv2.FONT_HERSHEY_SIMPLEX, 0.7 * k, (255, 255, 255), max(1, int(2 * k)), cv2.LINE_AA)
-    return img
+    return outlined_text(img, text, (int(10 * k), int(26 * k)), 0.7 * k, max(1, round(1.5 * k)),
+                         width=max(1, round(1.5 * k)))
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--segment", default="data/10526338824408452410_5714_660_5734_660")
     ap.add_argument("--cameras", nargs="+", default=list(CAMERAS), choices=CAMERAS)
-    ap.add_argument("--sources", nargs="+", default=["lidar", "dav2-small", "metric3d-vit-s-fast"])
+    ap.add_argument("--sources", nargs="+", default=["lidar", "stereo", "metric3d-vit-s-fast"])
     ap.add_argument("--view", default="chase")
     ap.add_argument("--size", default="1280x720", help="individual videos (rendered at this size)")
     ap.add_argument("--compare-size", default="640x360", help="per tile in the side-by-side video")

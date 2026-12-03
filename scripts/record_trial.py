@@ -31,7 +31,7 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SEGMENTS = {"A": "data/10526338824408452410_5714_660_5734_660",
             "B": "data/10017090168044687777_6380_000_6400_000"}
-SOURCES = ["lidar", "dav2-small", "metric3d-vit-s-fast"]
+SOURCES = ["lidar", "stereo", "metric3d-vit-s-fast", "dav2-small"]
 
 
 def git(*args) -> str:

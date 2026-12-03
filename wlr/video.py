@@ -45,3 +45,18 @@ class VideoWriter:
             self._w.close()
         else:
             self._w.release()
+
+
+def outlined_text(img: np.ndarray, text: str, org, scale: float, thickness: int = 1,
+                  colour=(255, 255, 255), outline=(0, 0, 0), width: int = 2) -> np.ndarray:
+    """White text with a dark outline, legible on any background.
+    The outline is the same text stamped at offsets around `org` with the SAME thickness: in
+    OpenCV 5's text renderer glyph advance grows with thickness, so drawing a thick dark copy
+    under a thin bright one (the usual trick) leaves the two misaligned."""
+    for dx in range(-width, width + 1):
+        for dy in range(-width, width + 1):
+            if dx or dy:
+                cv2.putText(img, text, (org[0] + dx, org[1] + dy), cv2.FONT_HERSHEY_SIMPLEX, scale,
+                            outline, thickness, cv2.LINE_AA)
+    cv2.putText(img, text, org, cv2.FONT_HERSHEY_SIMPLEX, scale, colour, thickness, cv2.LINE_AA)
+    return img

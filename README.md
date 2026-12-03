@@ -21,8 +21,8 @@ Lidar is used **only for evaluation**.
 | 1. Extractor + calibration check | done |
 | 2. Segment player + viser viewer | done |
 | 3. Live mono-depth → Gaussians | done (dav2-small and metric3d-vit-s-fast, pluggable) |
-| 4. Motion-stereo baseline | next |
-| 5. Offline per-scene 3DGS | |
+| 4. Motion-stereo baseline | done (`stereo` source; side cameras 2–4× more accurate than Metric3D where it returns depth) |
+| 5. Offline per-scene 3DGS | next (per-camera scale alignment of mono to stereo first) |
 | 6. Evaluation (depth vs lidar, PSNR, Hz) | |
 
 ## Setup
@@ -296,6 +296,60 @@ Known artefact: thin sky-coloured slivers at kerb and roof edges now persist unt
 - **Trees fan out and some façades lean,** worse on segment B. Each frame's depth of the same object differs a little, and the 10-frame window keeps every copy. Fixing it needs consistency checks or fusion across frames, not better single-frame depth.
 - **Overcast sky** on segment B is sometimes missed by the sky mask, leaving white sheets with dav2-small.
 - **Earlier renders kept for comparison:** `out/recon_*_105263_*_v1.*` were made before the faster sky mask; they look the same. The very first render, before the sky and edge fixes, was overwritten.
+
+## Motion stereo (milestone 4)
+
+[wlr/stereo.py](wlr/stereo.py) `MotionStereo` is a classical, deterministic camera-only depth source. Each camera is matched against its own previous frames, using the vehicle poses for the baseline. It is selected as source `stereo` in the viewer, `render_recon` and `record_trial`.
+
+**How it works:**
+- **Earlier frames:** up to 2 previous frames of the same camera whose centre moved 0.3–2.0 m. When the car stops there's no baseline, so no depth.
+- **Matching:** a plane sweep over 128 depths, uniform in inverse depth from 1.5 to 80 m, at 1/4 resolution. The cost is 1 − ZNCC over 9×9 windows.
+- **Picking a depth:** winner-take-all, then a parabola fit between neighbouring depths.
+- **Rejected pixels:** weak or ambiguous matches; textureless patches; too little parallax (the front camera's centre, where motion is along the optical axis); disagreement between the two earlier frames (more than 2 depths apart); sky; and small isolated speckles.
+
+**Rolling shutter.** Waymo's cameras read out *columns* over 44 ms: right to left on segment A, left to right on B. For the side cameras that is along the direction of travel, so at 6 m/s the camera centre moves ~0.26 m across one image, against a ~0.6 m baseline. Without correction, the left and right side cameras had opposite depth biases (−3.5% / +2.6%).
+
+[extract/extract_timing.py](extract/extract_timing.py) writes each image's trigger, shutter and readout times to `data/<segment>/image_timing.npz`. `SegmentDataset` turns those into a camera-centre offset per column (`CamView.centre_offset`), and the sweep uses it for both the current and earlier frames.
+
+Median AbsRel improvements from the correction:
+
+| Camera | A | B |
+|---|---|---|
+| SIDE_LEFT | 0.052 → 0.034 | 0.056 → 0.030 |
+| SIDE_RIGHT | 0.036 → 0.020 | |
+| FRONT_LEFT | | 0.036 → 0.026 |
+
+**Speed:** `torch.compile` fuses the memory-bound cost-volume passes, taking 500 → 205 ms for 5 cameras. With the sky mask it's ~235 ms, against ~300 ms for Metric3D.
+
+**Evaluated against lidar** (`python scripts/eval_stereo.py`, 20 frames per segment, each after 4 warm-up frames). Errors are AbsRel (median / mean):
+
+| segment | camera | coverage | stereo AbsRel (median / mean) | stereo d1 | metric3d AbsRel same px (median / mean) | metric3d d1 same px | metric3d AbsRel all px (median) |
+|---|---|---|---|---|---|---|---|
+| 105263 | FRONT | 48.2% | 0.047 / 0.097 | 0.891 | 0.056 / 0.089 | 0.895 | 0.053 |
+| 105263 | FRONT_LEFT | 42.0% | 0.030 / 0.073 | 0.928 | 0.051 / 0.078 | 0.934 | 0.053 |
+| 105263 | FRONT_RIGHT | 42.4% | 0.025 / 0.084 | 0.922 | 0.051 / 0.079 | 0.939 | 0.050 |
+| 105263 | SIDE_LEFT | 27.9% | 0.027 / 0.111 | 0.884 | 0.042 / 0.074 | 0.933 | 0.050 |
+| 105263 | SIDE_RIGHT | 34.9% | 0.020 / 0.090 | 0.923 | 0.063 / 0.093 | 0.919 | 0.069 |
+| 105263 | stereo time | 235 ms / frame (5 cams, incl. sky mask) | | | | | |
+| 100170 | FRONT | 26.7% | 0.048 / 0.106 | 0.864 | 0.102 / 0.145 | 0.817 | 0.093 |
+| 100170 | FRONT_LEFT | 22.8% | 0.027 / 0.112 | 0.909 | 0.068 / 0.091 | 0.921 | 0.074 |
+| 100170 | FRONT_RIGHT | 36.2% | 0.021 / 0.067 | 0.930 | 0.064 / 0.104 | 0.903 | 0.071 |
+| 100170 | SIDE_LEFT | 24.8% | 0.031 / 0.103 | 0.910 | 0.078 / 0.160 | 0.796 | 0.092 |
+| 100170 | SIDE_RIGHT | 31.5% | 0.023 / 0.088 | 0.917 | 0.092 / 0.129 | 0.845 | 0.101 |
+| 100170 | stereo time | 235 ms / frame (5 cams, incl. sky mask) | | | | | |
+
+**Findings:**
+- **Accuracy:** where stereo returns depth, its median error is 2–4× lower than Metric3D on the same pixels. On segment B's side cameras, the share within 25% of lidar is 0.91–0.92, against 0.80–0.85 for Metric3D.
+- **Coverage:** 23–48% of lidar pixels. Textureless road and walls, the front camera's centre, raindrops on segment B's lenses, and a stopped car all leave holes. Metric3D covers everything.
+- **Remaining outliers (7–11%):** about half are at object edges in the lidar, where the lidar itself is unreliable. Moving objects cause almost none.
+- **Next step:** stereo is accurate but sparse, and Metric3D is dense but its scale drifts per camera. The planned per-camera scale alignment will anchor Metric3D to stereo.
+- **Depth maps:** `out/stereo_depth_<seg>.jpg`.
+
+**Rejected tuning** (`scripts/eval_stereo.py` variants):
+- fp16 cost volumes: no faster, and lost coverage.
+- 96 depths: +outliers.
+- 1 earlier frame instead of 2: 2× faster, but more outliers on B.
+- 5×5 or 7×7 windows: less coverage and more outliers than 9×9.
 
 ## Recording trials
 

@@ -1,0 +1,273 @@
+"""Motion stereo: classical multi-view depth from each camera's own previous frames (milestone 4).
+
+Camera-only and deterministic: the vehicle poses give each camera a baseline between frames
+(~0.6 m at 6 m/s, 10 Hz). Side cameras move perpendicular to their optical axis, a clean
+lateral stereo pair; the front camera moves along its axis, so depth is unresolvable near the
+focus of expansion and is masked there.
+
+Per camera and frame (GPU, batched over depth planes):
+  1. Sources: the most recent previous frames of the same camera whose centre moved
+     min_baseline..max_baseline metres (up to n_src of them). None -> no depth.
+  2. Plane sweep: n_planes depths uniform in inverse depth over [d_min, d_max]. For a reference
+     pixel ray r and plane depth d, the source pixel is K_s (d R r + t) / z: linear in d, so all
+     planes come from two per-pixel vectors.
+  3. Cost: 1 - ZNCC over a win x win window (box filters), averaged over the sources that see
+     the pixel. ZNCC tolerates exposure changes between frames.
+  4. Winner-take-all + parabola sub-plane refinement in inverse depth.
+  5. Rejected (depth 0): weak best match (cost > max_cost), ambiguous (another minimum more than
+     2 planes away within uniqueness of the best), textureless patch (std < min_texture), too
+     little parallax (the sweep moves the pixel < min_sweep px in every source), inconsistent
+     (a source that sees the whole sweep picks a plane more than `consistency` away from the
+     joint winner; with a single source the cost threshold is stricter instead), sky, and
+     speckles (connected islands < speckle_size px that differ from their surroundings).
+
+Rolling shutter: Waymo's cameras read out COLUMNS right to left over ~44 ms. For the side
+cameras that is along the direction of travel, so at 6 m/s the camera centre moves ~0.26 m
+across one image, against a ~0.6 m stereo baseline. With image_timing.npz
+(extract/extract_timing.py) each column gets its own camera centre in the sweep, for the
+reference and the sources (rolling_shutter=True).
+"""
+from collections import deque
+
+import cv2
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from .recon import DepthBatch, _pad_batch
+
+_PROJECT = _COST = None
+
+
+def _kernels(compile_: bool):
+    """torch.compile fuses the ~10 memory-bound elementwise passes over the [D,H,W] cost volume.
+    Falls back to eager PyTorch if compilation is unavailable."""
+    global _PROJECT, _COST
+    if _PROJECT is not None:
+        return
+    _PROJECT, _COST = _project, _cost
+    if compile_:
+        try:
+            _PROJECT = torch.compile(_project, dynamic=False)
+            _COST = torch.compile(_cost, dynamic=False)
+        except Exception as e:      # noqa: BLE001
+            print(f"[stereo] torch.compile unavailable ({e}); running eager")
+
+
+def _gray(img: np.ndarray, scale: float, device) -> torch.Tensor:
+    g = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
+    if scale != 1:
+        g = cv2.resize(g, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    return torch.as_tensor(g, device=device).float() / 255.0
+
+
+def _rs(cv):
+    return None if getattr(cv, "rs_velocity", None) is None else (cv.rs_velocity, cv.rs_dt0, cv.rs_dt1)
+
+
+def _project(depths, A, b, k0, s0, ks, ss, Ws: int, Hs: int):
+    """Source pixel of every (plane, reference pixel). P = d K_s R r + K_s t, plus the rolling-
+    shutter centre offsets: + s0(u) k0 for the reference column, - ss(us) ks for the source column
+    (one fixed-point step, ss(x) = ss[0] + ss[1] x; a tensor so per-frame values don't trigger
+    recompiles). Returns us, vs [D,H,W] and inside."""
+    dd = depths[:, None, None]
+    Pz = dd * A[..., 2] + b[2] + s0 * k0[2]
+    Pu = dd * A[..., 0] + b[0] + s0 * k0[0]
+    Pv = dd * A[..., 1] + b[1] + s0 * k0[1]
+    us = Pu / Pz.clamp_min(1e-6)
+    sx = ss[0] + ss[1] * (us / (Ws - 1)).clamp(0, 1)
+    z = Pz - sx * ks[2]
+    us = (Pu - sx * ks[0]) / z.clamp_min(1e-6)
+    vs = (Pv - sx * ks[1]) / z.clamp_min(1e-6)
+    inside = (z > 0.1) & (us >= 0) & (us <= Ws - 1) & (vs >= 0) & (vs <= Hs - 1)
+    return us, vs, inside
+
+
+def _cost(warped, r, mu_r, sd_r, win: int):
+    """1 - ZNCC over win x win windows, [D,1,H,W] warped source vs [1,1,H,W] reference -> [D,H,W]."""
+    mu_w = _box(warped, win)
+    sd_w = (_box(warped * warped, win) - mu_w ** 2).clamp_min(0).sqrt()
+    cov = _box(warped * r, win) - mu_w * mu_r
+    zncc = cov / (sd_w * sd_r).clamp_min(1e-4)
+    return (1 - zncc[:, 0].float()).clamp(0, 2)
+
+
+def _box(x: torch.Tensor, k: int) -> torch.Tensor:
+    """k x k mean, separable (two 1-D passes: 2k instead of k^2 reads per pixel). Border windows
+    average only the pixels inside the image, exactly like the 2-D version."""
+    x = F.avg_pool2d(x, (1, k), stride=1, padding=(0, k // 2), count_include_pad=False)
+    return F.avg_pool2d(x, (k, 1), stride=1, padding=(k // 2, 0), count_include_pad=False)
+
+
+class MotionStereo:
+    camera_only = True
+
+    def __init__(self, scale: float = 0.5, stride: int = 2, n_planes: int = 128, d_min: float = 1.5,
+                 d_max: float = 80.0, win: int = 9, n_src: int = 2, min_baseline: float = 0.3,
+                 max_baseline: float = 2.0, max_gap: int = 8, max_cost: float = 0.35,
+                 uniqueness: float = 0.9, min_texture: float = 0.02, min_sweep: float = 12.0,
+                 consistency: int = 2, single_max_cost: float = 0.2, rolling_shutter: bool = True,
+                 speckle_size: int = 100, speckle_diff: int = 16, half: bool = False, compile_: bool = True,
+                 sky_mask: bool = True, device: str = "cuda"):
+        """scale: working resolution relative to the loaded images (0.5 of 1/2-res = 1/4 full res).
+        stride: Gaussian subsampling of the working grid (2 -> 1/8 full res like the other sources)."""
+        self.name = "stereo"
+        self.scale, self.stride, self.device = scale, stride, device
+        self.n_planes, self.d_min, self.d_max, self.win = n_planes, d_min, d_max, win
+        self.n_src, self.min_baseline, self.max_baseline, self.max_gap = n_src, min_baseline, max_baseline, max_gap
+        self.max_cost, self.uniqueness, self.min_texture, self.min_sweep = max_cost, uniqueness, min_texture, min_sweep
+        self.consistency, self.single_max_cost = consistency, single_max_cost
+        self.rolling_shutter = rolling_shutter
+        self.speckle_size, self.speckle_diff, self.half = speckle_size, speckle_diff, half
+        _kernels(compile_)
+        self.hist = {}                     # camera -> deque of (frame index, gray, K, T)
+        self.last_index = None
+        self.timing = {}
+        if sky_mask:
+            from .sky import SkySegmenter
+            self.sky = SkySegmenter()
+        else:
+            self.sky = None
+
+    def reset(self):
+        self.hist.clear()
+        self.last_index = None
+
+    def _sources(self, cam, T):
+        out = []
+        for idx, g, K, Ts, rs in reversed(self.hist.get(cam, ())):
+            b = np.linalg.norm(Ts[:3, 3] - T[:3, 3])
+            if self.min_baseline <= b <= self.max_baseline:
+                out.append((g, K, Ts, rs if self.rolling_shutter else None))
+                if len(out) == self.n_src:
+                    break
+        return out
+
+    @torch.no_grad()
+    def depth_one(self, ref: torch.Tensor, K: np.ndarray, T: np.ndarray, sources, rs=None) -> torch.Tensor:
+        """Reference gray [H,W], K, T (cam->world); sources [(gray, K, T, rs)] -> depth [H,W] (0 = none).
+        rs: rolling shutter (velocity [3], dt0, dt1) or None: the camera centre for column fraction x
+        is offset by velocity * (dt0 + dt1 x), for the reference and for every source."""
+        dev = self.device
+        H, W = ref.shape
+        if not sources:
+            return torch.zeros((H, W), device=dev)
+        inv = torch.linspace(1 / self.d_max, 1 / self.d_min, self.n_planes, device=dev)   # [D]
+        depths = 1 / inv
+        v, u = torch.meshgrid(torch.arange(H, device=dev).float(), torch.arange(W, device=dev).float(),
+                              indexing="ij")
+        Kt = torch.as_tensor(K, dtype=torch.float32, device=dev)
+        rays = torch.stack([(u - Kt[0, 2]) / Kt[0, 0], (v - Kt[1, 2]) / Kt[1, 1], torch.ones_like(u)], -1)
+
+        dt = torch.float16 if self.half else torch.float32
+        m0 = ref.mean()
+        r = (ref - m0)[None, None].to(dt)                                   # centred: fp16-safe variances
+        mu_r = _box(r, self.win)
+        sd_r = (_box(r * r, self.win) - mu_r ** 2).clamp_min(0).sqrt()
+        cost_sum = torch.zeros((self.n_planes, H, W), device=dev)
+        n_seen = torch.zeros((self.n_planes, H, W), device=dev)
+        sweep = torch.zeros((H, W), device=dev)
+        k_src, ok_src = [], []                                              # per-source winners
+        for g, Ks, Ts, rs_s in sources:
+            Hs, Ws = g.shape
+            Trel = np.linalg.inv(Ts) @ T                                     # ref cam -> src cam
+            R = torch.as_tensor(Trel[:3, :3], dtype=torch.float32, device=dev)
+            t = torch.as_tensor(Trel[:3, 3], dtype=torch.float32, device=dev)
+            Kst = torch.as_tensor(Ks, dtype=torch.float32, device=dev)
+            A = rays @ R.T @ Kst.T                                          # [H,W,3]: K_s R r
+            b = Kst @ t                                                     # [3]:     K_s t
+            Rws = torch.as_tensor(np.linalg.inv(Ts)[:3, :3], dtype=torch.float32, device=dev)
+            zero3 = torch.zeros(3, device=dev)
+            k0 = Kst @ Rws @ torch.as_tensor(rs[0], dtype=torch.float32, device=dev) if rs is not None else zero3
+            s0 = rs[1] + rs[2] * (u[0] / max(W - 1, 1)) if rs is not None else torch.zeros(W, device=dev)
+            ks = Kst @ Rws @ torch.as_tensor(rs_s[0], dtype=torch.float32, device=dev) if rs_s is not None else zero3
+            ss = torch.tensor([rs_s[1], rs_s[2]] if rs_s is not None else [0.0, 0.0], device=dev)
+            us, vs, inside = _PROJECT(depths, A, b, k0, s0, ks, ss, Ws, Hs)
+            sweep = torch.maximum(sweep, torch.hypot(us[0] - us[-1], vs[0] - vs[-1]))
+            grid = torch.stack([us / (Ws - 1) * 2 - 1, vs / (Hs - 1) * 2 - 1], -1)
+            warped = F.grid_sample((g - m0).to(dt)[None, None].expand(self.n_planes, 1, Hs, Ws), grid.to(dt),
+                                   mode="bilinear", padding_mode="border", align_corners=True)   # [D,1,H,W]
+            c = _COST(warped, r, mu_r, sd_r, self.win)
+            del warped, grid, us, vs
+            cost_sum += torch.where(inside, c, torch.zeros_like(c))
+            n_seen += inside.float()
+            k_src.append(torch.where(inside, c, torch.full_like(c, 9.0)).argmin(0))
+            ok_src.append(inside.all(0))
+        cost = torch.where(n_seen > 0, cost_sum / n_seen.clamp_min(1), torch.full_like(cost_sum, 2.0))
+
+        best, k = cost.min(0)                                               # [H,W]
+        # sub-plane refinement (parabola through the neighbours) in inverse depth
+        kc = k.clamp(1, self.n_planes - 2)
+        c0 = cost.gather(0, (kc - 1)[None])[0]
+        c1 = cost.gather(0, kc[None])[0]
+        c2 = cost.gather(0, (kc + 1)[None])[0]
+        den = c0 - 2 * c1 + c2
+        off = torch.where(den > 1e-6, 0.5 * (c0 - c2) / den, torch.zeros_like(den)).clamp(-0.5, 0.5)
+        step = inv[1] - inv[0]
+        inv_best = inv[kc] + off * step
+        # uniqueness: best cost outside +-2 planes of the winner
+        far = (torch.arange(self.n_planes, device=dev)[:, None, None] - k[None]).abs() > 2
+        second = torch.where(far, cost, torch.full_like(cost, 9.0)).min(0).values
+        ok = (best <= self.max_cost) & (best <= self.uniqueness * second)
+        ok &= sd_r[0, 0].float() >= self.min_texture
+        ok &= sweep >= self.min_sweep
+        ok &= (k > 0) & (k < self.n_planes - 1)                             # not pinned to the range ends
+        # multi-view consistency: every source that sees the whole sweep picks (nearly) the same plane
+        for ks, oks in zip(k_src, ok_src):
+            ok &= ~oks | ((ks - k).abs() <= self.consistency)
+        if len(sources) == 1:
+            ok &= best <= self.single_max_cost                              # one view: be stricter
+        depth = torch.where(ok, 1 / inv_best, torch.zeros_like(inv_best))
+        if self.speckle_size:
+            # drop small islands that disagree with their surroundings (cv2.filterSpeckles on
+            # inverse depth quantised so speckle_diff ~ 2 plane steps)
+            q = (torch.where(ok, inv_best, torch.zeros_like(inv_best)) / step * 8).round().short().cpu().numpy()
+            cv2.filterSpeckles(q, 0, self.speckle_size, self.speckle_diff)
+            depth = torch.where(torch.as_tensor(q, device=dev) > 0, depth, torch.zeros_like(depth))
+        return depth
+
+    @torch.no_grad()
+    def __call__(self, f) -> DepthBatch:
+        import time
+        if self.last_index is not None and not (0 < f.index - self.last_index <= self.max_gap):
+            self.reset()                                                    # seek: history invalid
+        self.last_index = f.index
+        cams = list(f.cams.values())
+        t0 = time.perf_counter()
+        depths, rgbs, Ks, grays = [], [], [], []
+        for cv in cams:
+            g = _gray(cv.image, self.scale, self.device)
+            K = cv.K.copy()
+            K[:2] *= self.scale
+            rs = _rs(cv) if self.rolling_shutter else None
+            d = self.depth_one(g, K, cv.T_cam_to_world, self._sources(cv.name, cv.T_cam_to_world), rs)
+            depths.append(d)
+            grays.append(g)
+            Ks.append(K)
+            h, w = g.shape
+            rgbs.append(cv2.resize(cv.image, (w, h), interpolation=cv2.INTER_AREA))
+        torch.cuda.synchronize()
+        t1 = time.perf_counter()
+        sky_all = None
+        if self.sky is not None:
+            skies = self.sky([cv.image for cv in cams])
+            sky_all = []
+            for d, s in zip(depths, skies):
+                s = F.interpolate(s[None, None].float(), d.shape, mode="nearest")[0, 0] > 0.5
+                sky_all.append(s)
+            depths = [torch.where(s, torch.zeros_like(d), d) for d, s in zip(depths, sky_all)]
+        for cv, g, K in zip(cams, grays, Ks):
+            q = self.hist.setdefault(cv.name, deque(maxlen=self.max_gap))
+            q.append((f.index, g, K, cv.T_cam_to_world, _rs(cv)))
+        H = max(d.shape[0] for d in depths)
+        W = max(d.shape[1] for d in depths)
+        D = torch.zeros((len(cams), H, W), device=self.device)
+        S = torch.zeros((len(cams), H, W), dtype=torch.bool, device=self.device)
+        for b, d in enumerate(depths):
+            D[b, :d.shape[0], :d.shape[1]] = d
+            if sky_all is not None:
+                S[b, :d.shape[0], :d.shape[1]] = sky_all[b]
+        self.timing = {"stereo_ms": (t1 - t0) * 1000}
+        return DepthBatch(D, _pad_batch(rgbs, H, W, np.uint8), np.stack(Ks),
+                          np.stack([cv.T_cam_to_world for cv in cams]), self.stride,
+                          S if sky_all is not None else None)

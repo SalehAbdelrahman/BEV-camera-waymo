@@ -21,7 +21,18 @@ class CamView:
     name: str
     image: np.ndarray            # HxWx3 uint8 RGB, undistorted
     K: np.ndarray                # 3x3 for this image size
-    T_cam_to_world: np.ndarray   # 4x4, OpenCV camera axes
+    T_cam_to_world: np.ndarray   # 4x4, OpenCV camera axes (vehicle pose at the image pose time)
+    # Rolling shutter (None if the segment has no image_timing.npz): the camera centre for image
+    # column fraction x in [0,1] is T_cam_to_world[:3,3] + rs_velocity * (rs_dt0 + rs_dt1 * x).
+    rs_velocity: np.ndarray | None = None   # [3] world m/s
+    rs_dt0: float = 0.0
+    rs_dt1: float = 0.0
+
+    def centre_offset(self, x):
+        """World offset of the camera centre for column fraction(s) x (rolling shutter)."""
+        if self.rs_velocity is None:
+            return np.zeros(np.shape(x) + (3,))
+        return np.multiply.outer(self.rs_dt0 + self.rs_dt1 * np.asarray(x, float), self.rs_velocity)
 
     @property
     def hw(self):
@@ -64,6 +75,35 @@ class SegmentDataset:
             self.K[c], self.dist[c], self.size[c] = Ks, dist, (w, h)
             self.T_cam_to_vehicle[c] = np.array(cc["T_cam_to_vehicle"], dtype=np.float64)
             self._maps[c] = cv2.initUndistortRectifyMap(Ks, dist, None, Ks, (w, h), cv2.CV_32FC1)
+        self._load_timing()
+
+    def _load_timing(self):
+        """Rolling-shutter model from image_timing.npz (extract/extract_timing.py), if present.
+        Columns are read out over `readout` s: RIGHT_TO_LEFT (segment A) exposes column fraction x
+        (0 = left) at trigger + shutter/2 + (1 - x) * readout, LEFT_TO_RIGHT (segment B) at
+        trigger + shutter/2 + x * readout. Velocity: backward difference of the image poses
+        (live-valid; forward difference for frame 0)."""
+        self.rs = None
+        path = os.path.join(self.root, "image_timing.npz")
+        if not os.path.exists(path):
+            return
+        t = np.load(path)
+        self.rs = {}
+        for c in self.cameras:
+            direction = int(t[f"{c}_rolling_shutter_direction"])
+            assert direction in (2, 4), f"{c}: rolling shutter direction {direction} not modelled"
+            ts = t[f"{c}_pose_timestamp"]
+            readout = t[f"{c}_readout_done"] - t[f"{c}_trigger"] - t[f"{c}_shutter"]
+            start = t[f"{c}_trigger"] + t[f"{c}_shutter"] / 2 - ts                # first column read
+            if direction == 4:          # RIGHT_TO_LEFT: x = 1 first, x = 0 last
+                dt0, dt1 = start + readout, -readout
+            else:                       # LEFT_TO_RIGHT: x = 0 first
+                dt0, dt1 = start, readout
+            C = self.image_poses[c][:, :3, 3]
+            v = np.zeros_like(C)
+            v[1:] = (C[1:] - C[:-1]) / np.diff(ts)[:, None]
+            v[0] = v[1] if len(v) > 1 else 0
+            self.rs[c] = (v, dt0, dt1)
 
     def __len__(self):
         return len(self.T_vehicle_to_world)
@@ -83,7 +123,11 @@ class SegmentDataset:
         f = Frame(i, int(self.timestamps_us[i]), self.T_vehicle_to_world[i], boxes=self.boxes[i])
         for c in self.cameras:
             img = self.image(i, c) if load_images else None
-            f.cams[c] = CamView(c, img, self.K[c], self.T_cam_to_world(i, c))
+            cv = CamView(c, img, self.K[c], self.T_cam_to_world(i, c))
+            if self.rs is not None:
+                v, dt0, dt1 = self.rs[c]
+                cv.rs_velocity, cv.rs_dt0, cv.rs_dt1 = v[i], float(dt0[i]), float(dt1[i])
+            f.cams[c] = cv
         return f
 
     def lidar_depth(self, i: int, cam: str):
