@@ -65,6 +65,10 @@ def _gray(img: np.ndarray, scale: float, device) -> torch.Tensor:
     return torch.as_tensor(g, device=device).float() / 255.0
 
 
+REASONS = ("valid", "no parallax", "textureless", "weak match", "ambiguous", "range end",
+           "inconsistent", "speckle", "sky", "no baseline")
+
+
 def _rs(cv):
     return None if getattr(cv, "rs_velocity", None) is None else (cv.rs_velocity, cv.rs_dt0, cv.rs_dt1)
 
@@ -109,7 +113,7 @@ class MotionStereo:
     def __init__(self, scale: float = 0.5, stride: int = 2, n_planes: int = 128, d_min: float = 1.5,
                  d_max: float = 80.0, win: int = 9, n_src: int = 2, min_baseline: float = 0.3,
                  max_baseline: float = 2.0, max_gap: int = 8, max_cost: float = 0.35,
-                 uniqueness: float = 0.9, min_texture: float = 0.02, min_sweep: float = 12.0,
+                 uniqueness: float = 0.9, min_texture: float = 0.01, min_sweep: float = 12.0,
                  consistency: int = 2, single_max_cost: float = 0.2, rolling_shutter: bool = True,
                  speckle_size: int = 100, speckle_diff: int = 16, half: bool = False, compile_: bool = True,
                  sky_mask: bool = True, device: str = "cuda"):
@@ -155,6 +159,7 @@ class MotionStereo:
         dev = self.device
         H, W = ref.shape
         if not sources:
+            self.last_reason = torch.full((H, W), REASONS.index("no baseline"), dtype=torch.uint8, device=dev)
             return torch.zeros((H, W), device=dev)
         inv = torch.linspace(1 / self.d_max, 1 / self.d_min, self.n_planes, device=dev)   # [D]
         depths = 1 / inv
@@ -212,22 +217,30 @@ class MotionStereo:
         # uniqueness: best cost outside +-2 planes of the winner
         far = (torch.arange(self.n_planes, device=dev)[:, None, None] - k[None]).abs() > 2
         second = torch.where(far, cost, torch.full_like(cost, 9.0)).min(0).values
-        ok = (best <= self.max_cost) & (best <= self.uniqueness * second)
-        ok &= sd_r[0, 0].float() >= self.min_texture
-        ok &= sweep >= self.min_sweep
-        ok &= (k > 0) & (k < self.n_planes - 1)                             # not pinned to the range ends
-        # multi-view consistency: every source that sees the whole sweep picks (nearly) the same plane
-        for ks, oks in zip(k_src, ok_src):
-            ok &= ~oks | ((ks - k).abs() <= self.consistency)
-        if len(sources) == 1:
-            ok &= best <= self.single_max_cost                              # one view: be stricter
+        # rejection tests, in the order REASONS lists them; reason = first test a pixel fails
+        consistent = torch.ones_like(best, dtype=torch.bool)
+        for ks, oks in zip(k_src, ok_src):  # every source that sees the whole sweep picks ~the same plane
+            consistent &= ~oks | ((ks - k).abs() <= self.consistency)
+        tests = [sweep >= self.min_sweep,                                   # parallax
+                 sd_r[0, 0].float() >= self.min_texture,                    # texture
+                 best <= (self.single_max_cost if len(sources) == 1 else self.max_cost),   # match quality
+                 best <= self.uniqueness * second,                          # unambiguous
+                 (k > 0) & (k < self.n_planes - 1),                         # not pinned to the range ends
+                 consistent]
+        reason = torch.zeros_like(k, dtype=torch.uint8)
+        for code, t in enumerate(tests, start=1):
+            reason = torch.where((reason == 0) & ~t, torch.full_like(reason, code), reason)
+        ok = reason == 0
         depth = torch.where(ok, 1 / inv_best, torch.zeros_like(inv_best))
         if self.speckle_size:
             # drop small islands that disagree with their surroundings (cv2.filterSpeckles on
             # inverse depth quantised so speckle_diff ~ 2 plane steps)
             q = (torch.where(ok, inv_best, torch.zeros_like(inv_best)) / step * 8).round().short().cpu().numpy()
             cv2.filterSpeckles(q, 0, self.speckle_size, self.speckle_diff)
-            depth = torch.where(torch.as_tensor(q, device=dev) > 0, depth, torch.zeros_like(depth))
+            kept = torch.as_tensor(q, device=dev) > 0
+            reason = torch.where(ok & ~kept, torch.full_like(reason, len(tests) + 1), reason)
+            depth = torch.where(kept, depth, torch.zeros_like(depth))
+        self.last_reason = reason
         return depth
 
     @torch.no_grad()
@@ -238,7 +251,7 @@ class MotionStereo:
         self.last_index = f.index
         cams = list(f.cams.values())
         t0 = time.perf_counter()
-        depths, rgbs, Ks, grays = [], [], [], []
+        depths, rgbs, Ks, grays, reasons = [], [], [], [], []
         for cv in cams:
             g = _gray(cv.image, self.scale, self.device)
             K = cv.K.copy()
@@ -246,6 +259,7 @@ class MotionStereo:
             rs = _rs(cv) if self.rolling_shutter else None
             d = self.depth_one(g, K, cv.T_cam_to_world, self._sources(cv.name, cv.T_cam_to_world), rs)
             depths.append(d)
+            reasons.append(self.last_reason)
             grays.append(g)
             Ks.append(K)
             h, w = g.shape
@@ -260,6 +274,8 @@ class MotionStereo:
                 s = F.interpolate(s[None, None].float(), d.shape, mode="nearest")[0, 0] > 0.5
                 sky_all.append(s)
             depths = [torch.where(s, torch.zeros_like(d), d) for d, s in zip(depths, sky_all)]
+            reasons = [torch.where(s, torch.full_like(r, REASONS.index("sky")), r) for r, s in zip(reasons, sky_all)]
+        self.reasons = {cv.name: r for cv, r in zip(cams, reasons)}     # per-pixel rejection reason (REASONS)
         for cv, g, K in zip(cams, grays, Ks):
             q = self.hist.setdefault(cv.name, deque(maxlen=self.max_gap))
             q.append((f.index, g, K, cv.T_cam_to_world, _rs(cv)))
