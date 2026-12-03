@@ -94,11 +94,14 @@ class ScaledSource(FakeSource):
                           np.full((1, 320, 480, 3), 128, np.uint8), KR[None], T[None], stride=4)
 
 
-def test_fusion_keeps_one_copy_of_a_revisited_surface():
-    rec = Reconstructor(FakeSource(), window=10, radius=1e9, align=False)
-    n1 = len(rec.step(make_frame(0))["means"])
-    n2 = len(rec.step(make_frame(1))["means"])          # same pose, same surface
-    assert n2 == n1 and rec.timing["carved"] == n1
+def test_fusion_keeps_only_recent_copies_of_a_revisited_surface():
+    rec = Reconstructor(FakeSource(), window=10, radius=1e9, keep_recent=3)
+    sizes = [len(rec.step(make_frame(i))["means"]) for i in range(6)]   # same pose, same surface
+    n1 = sizes[0]
+    assert sizes[:3] == [n1, 2 * n1, 3 * n1]            # the last 3 observations blend
+    assert sizes[3:] == [3 * n1] * 3                    # older copies are carved
+    rec1 = Reconstructor(FakeSource(), window=10, radius=1e9, keep_recent=1)
+    assert [len(rec1.step(make_frame(i))["means"]) for i in range(3)] == [n1] * 3
 
 
 def test_carve_keeps_occluded_and_out_of_view_drops_floaters_and_sky():
@@ -113,11 +116,14 @@ def test_carve_keeps_occluded_and_out_of_view_drops_floaters_and_sky():
         cam(-0.6, -0.4, 1.0),  # outside the image                     -> keep
         cam(0, -0.25 * 50, 50.0),  # projects into the sky rows        -> carve
     ]), dtype=torch.float32, device="cuda")
-    assert carve_mask(pts, ref, K[None], T, tol=0.2).tolist() == [True, True, False, False, True]
+    front, on = carve_mask(pts, ref, K[None], T, tol=0.2)
+    assert front.tolist() == [True, False, False, False, True]    # floater, sky
+    assert on.tolist() == [False, True, False, False, False]      # stale copy of the surface
 
 
 def test_scale_alignment_pulls_a_jittered_frame_towards_the_window():
-    rec = Reconstructor(ScaledSource([1.0, 1.1]), window=10, radius=1e9, fuse=False, align_strength=0.7)
+    rec = Reconstructor(ScaledSource([1.0, 1.1]), window=10, radius=1e9, fuse=False, align=True,
+                        align_strength=0.7)
     rec.step(make_frame(0))
     rec.step(make_frame(1))                             # this frame's depth is 10% too far
     assert abs(rec.timing["scale"] - (1 / 1.1) ** 0.7) < 0.01

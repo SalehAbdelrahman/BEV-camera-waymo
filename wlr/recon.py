@@ -152,18 +152,23 @@ def _project(means: torch.Tensor, K: np.ndarray, T: np.ndarray, H: int, W: int):
 
 @torch.no_grad()
 def carve_mask(means: torch.Tensor, ref: torch.Tensor, K: np.ndarray, T: np.ndarray, tol: float):
-    """Gaussians that a current camera sees IN FRONT OF or ON its newly observed surface.
+    """Classify window Gaussians against the surface the current cameras now observe.
 
-    ref [B,H,W]: depth to carve against (inf = open sky, 0 = unknown: never carve).
-    A Gaussian at z-depth z projecting to a pixel with ref r is carved if z < r * (1 + tol):
-    it is either a stale copy of the same surface or floats in front of it. Gaussians behind the
-    surface (occluded) and outside every view are kept."""
+    ref [B,H,W]: depth to compare with (inf = open sky, 0 = unknown: never carve).
+    For a Gaussian at z-depth z projecting to a pixel with ref r:
+      front:  z < r * (1 - tol)              floats in front of the surface (or in the sky)
+      on:     r * (1 - tol) <= z < r*(1+tol)  another copy of the surface the camera sees now
+    Gaussians behind the surface (occluded) or outside every view are in neither mask.
+    Returns (front, on) bool masks."""
     B, H, W = ref.shape
-    carve = torch.zeros(len(means), dtype=torch.bool, device=means.device)
+    front = torch.zeros(len(means), dtype=torch.bool, device=means.device)
+    on = torch.zeros_like(front)
     for b, u, v, z, ok in _project(means, K, T, H, W):
         r = ref[b, v, u]
-        carve |= ok & (r > 0) & (z < r * (1 + tol))
-    return carve
+        ok = ok & (r > 0)
+        front |= ok & (z < r * (1 - tol))
+        on |= ok & (z >= r * (1 - tol)) & (z < r * (1 + tol))
+    return front, on & ~front
 
 
 @torch.no_grad()
@@ -189,23 +194,25 @@ def window_scale(means: torch.Tensor, depth: torch.Tensor, K: np.ndarray, T: np.
 class Reconstructor:
     def __init__(self, source, style: SplatStyle = SplatStyle(), window: int = 30, radius: float = 60.0,
                  max_range: float = 70.0, mask_dynamic: bool = True, edge_ratio: float | None = 1.2,
-                 color: str = "levels", fuse: bool = True, carve_tol: float = 0.2,
-                 align: bool = True, align_strength: float = 0.7, align_clamp=(0.85, 1.18)):
+                 color: str = "levels", fuse: bool = True, carve_tol: float = 0.2, keep_recent: int = 3,
+                 align: bool = False, align_strength: float = 0.7, align_clamp=(0.85, 1.18)):
         """edge_ratio: drop depth-edge pixels (see edge_mask); None disables. Applied to camera-only
         sources (lidar depth is already edge-aware).
         color: "raw" | "levels" (GPU, default) | "clahe" (OpenCV). Cosmetic only.
-        fuse: before adding a frame, carve older Gaussians that the current cameras see in front
-            of / on their newly observed surface (carve_mask). Visible surfaces then come only from
-            the newest observation; what has left the view is kept. Stops the window stacking
+        fuse: before adding a frame, carve window Gaussians against the surface the current cameras
+            observe (carve_mask): anything floating in front of it is always removed; other copies
+            of that surface are removed once they are more than keep_recent frames old. Visible
+            surfaces then come from the last few observations (which blend, averaging depth noise
+            and softening seams); what has left the view is kept. Stops the window stacking many
             slightly different copies of the same object (trees "fanning out").
-        align: rescale each new frame's depth towards the window it lands in (median ratio
-            between the rendered window and the new depth, clamped to align_clamp, applied with
-            exponent align_strength so the map stays anchored to the model's metric scale).
-            Camera-only sources only. Reduces frame-to-frame scale pulsing."""
+        align: rescale each new frame's depth towards the window it lands in (window_scale,
+            clamped to align_clamp, applied with exponent align_strength). Camera-only sources.
+            Off by default: on both segments it did not reduce per-camera scale variation vs lidar
+            (scripts/eval_fusion.py), so the variation is not a frame-global jitter."""
         self.source, self.style = source, style
         self.edge_ratio = edge_ratio
         self.color = color
-        self.fuse, self.carve_tol = fuse, carve_tol
+        self.fuse, self.carve_tol, self.keep_recent = fuse, carve_tol, keep_recent
         self.align, self.align_strength, self.align_clamp = align, align_strength, align_clamp
         self.last_depth = None
         self.window, self.radius, self.max_range = window, radius, max_range
@@ -248,11 +255,17 @@ class Reconstructor:
             ref = torch.where(far & (ref == 0), torch.full_like(ref, self.max_range), ref)
             if batch.sky is not None:
                 ref = torch.where(batch.sky, torch.full_like(ref, float("inf")), ref)
+            # one pass over the whole window, then split back into frames (oldest first)
+            sizes = [len(g["means"]) for g in self.frames]
+            age = torch.repeat_interleave(torch.arange(len(sizes), 0, -1, device=depth.device),
+                                          torch.as_tensor(sizes, device=depth.device))
+            front, on = carve_mask(torch.cat([g["means"] for g in self.frames]), ref, batch.K, batch.T,
+                                   self.carve_tol)
+            keep = ~(front | (on & (age >= self.keep_recent)))
+            n_carved = int((~keep).sum())
             kept = []
-            for g in self.frames:
-                c = carve_mask(g["means"], ref, batch.K, batch.T, self.carve_tol)
-                n_carved += int(c.sum())
-                kept.append({k: v[~c] for k, v in g.items()})
+            for g, kp in zip(self.frames, keep.split(sizes)):
+                kept.append({k: v[kp] for k, v in g.items()})
             self.frames = deque(kept, maxlen=self.window)
 
         rgb = batch.rgb
