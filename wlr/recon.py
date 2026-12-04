@@ -101,6 +101,9 @@ class MonoSource:
 def make_source(name: str, ds=None, **kw):
     if name == "lidar":
         return LidarSource(ds)
+    if name == "anchored":
+        from .anchor import AnchoredSource
+        return AnchoredSource(**kw)
     if name == "stereo":
         from .stereo import MotionStereo
         return MotionStereo(**kw)

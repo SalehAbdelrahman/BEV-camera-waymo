@@ -23,7 +23,7 @@ from .player import SegmentPlayer
 from .recon import Reconstructor, make_source
 from .render import VIEWS, render, view_points
 
-RECON_SOURCES = ("off", "metric3d-vit-s-fast", "stereo", "dav2-small", "metric3d-vit-s", "lidar")
+RECON_SOURCES = ("off", "metric3d-vit-s-fast", "anchored", "stereo", "dav2-small", "metric3d-vit-s", "lidar")
 
 BOX_EDGES = np.array([(0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4),
                       (0, 4), (1, 5), (2, 6), (3, 7)])

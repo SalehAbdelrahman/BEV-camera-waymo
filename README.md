@@ -22,7 +22,7 @@ Lidar is used **only for evaluation**.
 | 2. Segment player + viser viewer | done |
 | 3. Live mono-depth → Gaussians | done (dav2-small and metric3d-vit-s-fast, pluggable) |
 | 4. Motion-stereo baseline | done (`stereo` source; side cameras 2–4× more accurate than Metric3D where it returns depth) |
-| 5. Offline per-scene 3DGS | next (per-camera scale alignment of mono to stereo first) |
+| 5. Offline per-scene 3DGS | in progress (step 1 done: `anchored` source, Metric3D scaled per camera to stereo) |
 | 6. Evaluation (depth vs lidar, PSNR, Hz) | |
 
 ## Setup
@@ -342,7 +342,7 @@ Median AbsRel improvements from the correction:
 - **Accuracy:** where stereo returns depth, its median error is 2–4× lower than Metric3D on the same pixels. On segment B's side cameras, the share within 25% of lidar is 0.91–0.92, against 0.80–0.85 for Metric3D.
 - **Coverage:** 23–48% of lidar pixels. Textureless road and walls, the front camera's centre, raindrops on segment B's lenses, and a stopped car all leave holes. Metric3D covers everything.
 - **Remaining outliers (7–11%):** about half are at object edges in the lidar, where the lidar itself is unreliable. Moving objects cause almost none.
-- **Next step:** stereo is accurate but sparse, and Metric3D is dense but its scale drifts per camera. The planned per-camera scale alignment will anchor Metric3D to stereo.
+- **Next step:** stereo is accurate but sparse, and Metric3D is dense but its scale drifts per camera. [Stereo-anchored Metric3D](#stereo-anchored-metric3d-milestone-5-step-1) combines the two.
 - **Depth maps:** `out/stereo_depth_<seg>.jpg`.
 
 **Rejected tuning** (`scripts/eval_stereo.py` variants):
@@ -350,6 +350,33 @@ Median AbsRel improvements from the correction:
 - 96 depths: +outliers.
 - 1 earlier frame instead of 2: 2× faster, but more outliers on B.
 - 5×5 or 7×7 windows: less coverage and more outliers than 9×9.
+
+## Stereo-anchored Metric3D (milestone 5, step 1)
+
+[wlr/anchor.py](wlr/anchor.py) `AnchoredSource` (source `anchored`) runs Metric3D and motion stereo on every frame and uses stereo to fix Metric3D's per-camera scale. Per camera:
+1. **Scale this frame:** median of log(stereo / Metric3D) over pixels where both have depth (2–60 m). It needs at least 300 such pixels; otherwise the previous estimate stands (for example, when the car stops and stereo has no baseline).
+2. **Smoothing:** a running estimate in log space (EMA weight 0.3), clamped to 0.7–1.4, so one bad frame can't jerk the scale. It resets on a seek.
+3. **Fill:** Metric3D × scale everywhere, and stereo's own depth wherever stereo agrees with that within 15%.
+
+Lidar is not used. The output keeps Metric3D's grid, stride and sky mask, so it's dense like Metric3D.
+
+**Evaluated against lidar** (`python scripts/eval_anchor.py` → `out/anchor_eval.md`). One sequential pass per segment, scored on 38 frames. *Oracle* rescales each image by its own lidar median: the best any single scale per image can do.
+
+| | A: AbsRel median / mean | A: overlap disagreement | B: AbsRel median / mean | B: overlap disagreement |
+|---|---|---|---|---|
+| Metric3D as predicted | 0.054 / 0.087 | 0.065 | 0.087 / 0.133 | 0.115 |
+| scaled per frame | 0.044 / 0.079 | 0.053 | 0.066 / 0.105 | 0.090 |
+| scaled, smoothed | 0.046 / 0.080 | 0.054 | 0.067 / 0.104 | 0.090 |
+| **scaled, smoothed + stereo fill (default)** | **0.037 / 0.075** | **0.044** | **0.056 / 0.098** | **0.085** |
+| oracle lidar scale | 0.041 / 0.076 | 0.051 | 0.047 / 0.085 | 0.080 |
+
+Overlap disagreement is the median relative depth difference where neighbouring cameras see the same surface (`check_alignment.mono_stats`), i.e. the doubled surfaces in the map.
+
+**Findings:**
+- **Error:** down 31% on A and 36% on B. On A it beats the oracle, because the stereo fill corrects shape as well as scale.
+- **Seams:** down 32% on A and 26% on B. B's front camera, which read 8% long, now reads 0.998.
+- **Scale drift is real:** the lidar truth itself swings 0.65–1.18 frame to frame on B's side cameras. Heavier smoothing would lag behind it; per-frame and EMA 0.3 score about the same; the EMA guards against single-frame stereo failures.
+- **Cost:** stereo and Metric3D both run one after the other: 562 ms depth, **1.5 Hz** end to end on segment B, against 2.4 Hz for Metric3D alone (`out/trials/2026-12-03_2210_anchored`).
 
 ## Recording trials
 
