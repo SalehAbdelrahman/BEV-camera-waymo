@@ -63,14 +63,14 @@ def make_frame(i, x=0.0):
 
 
 def test_window_eviction_reset_and_radius():
-    rec = Reconstructor(FakeSource(), window=3, radius=1e9, max_range=70.0, fuse=False, align=False,
+    rec = Reconstructor(FakeSource(), window=3, radius=1e9, max_range=70.0, fuse=False,
                         persist=False)
     sizes = [len(rec.step(make_frame(i))["means"]) for i in range(5)]
     assert sizes[1] == 2 * sizes[0] and sizes[2] == 3 * sizes[0]
     assert sizes[3] == sizes[4] == 3 * sizes[0]        # capped at the window size
     rec.step(make_frame(1))                            # seek backwards -> window resets
     assert len(rec.frames) == 1
-    near = Reconstructor(FakeSource(), window=3, radius=10.0, fuse=False, align=False)
+    near = Reconstructor(FakeSource(), window=3, radius=10.0, fuse=False)
     g = near.step(make_frame(0))
     ego = torch.zeros(2, device="cuda")
     assert (g["means"][:, :2] - ego).norm(dim=1).max() < 10.0
@@ -94,22 +94,6 @@ def test_persistent_map_does_not_stack_a_revisited_surface():
     assert sizes[-1] == sizes[-2] == 2 * sizes[0]               # old copies carved, map included
 
 
-KR = np.array([[1000.0, 0, 240], [0, 1000.0, 30], [0, 0, 1]])   # realistic focal (Waymo 1/2 res)
-
-
-class ScaledSource(FakeSource):
-    """Ground seen by a realistic camera; the depth of frame i is multiplied by scales[i]
-    (a model's frame-to-frame scale jitter)."""
-
-    def __init__(self, scales):
-        self.scales = scales
-
-    def __call__(self, f):
-        d = ground(K=KR, H=320, W=480)
-        d[d > 60] = 0
-        T = f.cams["FRONT"].T_cam_to_world
-        return DepthBatch(torch.tensor(d * self.scales[f.index], device="cuda")[None],
-                          np.full((1, 320, 480, 3), 128, np.uint8), KR[None], T[None], stride=4)
 
 
 def test_fusion_keeps_only_recent_copies_of_a_revisited_surface():
@@ -137,14 +121,6 @@ def test_carve_keeps_occluded_and_out_of_view_drops_floaters_and_sky():
     front, on = carve_mask(pts, ref, K[None], T, tol=0.2)
     assert front.tolist() == [True, False, False, False, True]    # floater, sky
     assert on.tolist() == [False, True, False, False, False]      # stale copy of the surface
-
-
-def test_scale_alignment_pulls_a_jittered_frame_towards_the_window():
-    rec = Reconstructor(ScaledSource([1.0, 1.1]), window=10, radius=1e9, fuse=False, align=True,
-                        align_strength=0.7)
-    rec.step(make_frame(0))
-    rec.step(make_frame(1))                             # this frame's depth is 10% too far
-    assert abs(rec.timing["scale"] - (1 / 1.1) ** 0.7) < 0.01
 
 
 def test_render_of_nothing_is_background_not_a_crash():

@@ -44,6 +44,20 @@ def test_ema_smooths_and_keeps_scale_without_stereo():
 def test_fill_uses_agreeing_stereo_only():
     truth, mono, stereo = _batches(1.0)
     stereo.depth[0, 0, 0] = truth[0, 0] * 2                 # one gross stereo outlier
-    out = StereoAnchor(ema=1.0, min_px=50, fill=True)(["FRONT"], mono, stereo)
+    out = StereoAnchor(ema=1.0, min_px=50, fill="pixel")(["FRONT"], mono, stereo)
     assert torch.isclose(out[0, 0, 0], truth[0, 0])         # outlier rejected, mono kept
     assert torch.allclose(out[0], truth, rtol=1e-4)
+
+
+def test_field_corrects_smooth_shape_error_without_noise():
+    """Mono bends 20% across the image (a shape error no single scale fixes); the field removes
+    most of it and, unlike pixel fill, leaves no step between neighbouring pixels."""
+    truth, mono, stereo = _batches(1.0, cover=0.3)
+    ramp = torch.linspace(0.9, 1.1, truth.shape[1], device="cuda")[None]
+    mono.depth[0] = truth / ramp
+    scale = StereoAnchor(ema=1.0, min_px=50)(["FRONT"], mono, stereo)[0]
+    field = StereoAnchor(ema=1.0, min_px=50, fill="field", sigma=4)(["FRONT"], mono, stereo)[0]
+    err = lambda d: float(((d / truth - 1).abs())[:, 12:-12].median())    # away from the borders
+    assert err(field) < 0.3 * err(scale)
+    ratio = field / mono.depth[0]                                           # the applied correction
+    assert float((ratio[:, 1:] / ratio[:, :-1] - 1).abs().max()) < 0.01   # smooth: no per-pixel steps

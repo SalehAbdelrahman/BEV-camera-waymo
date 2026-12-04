@@ -18,7 +18,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from .color import enhance_clahe, enhance_levels
+from .color import enhance_levels
 from .densify import complete_depth, sparse_to_grid
 from .gaussians import SplatStyle, concat, gaussians_from_depth
 
@@ -179,31 +179,10 @@ def carve_mask(means: torch.Tensor, ref: torch.Tensor, K: np.ndarray, T: np.ndar
     return front, on & ~front
 
 
-@torch.no_grad()
-def window_scale(means: torch.Tensor, depth: torch.Tensor, K: np.ndarray, T: np.ndarray,
-                 lo: float = 0.75, hi: float = 1.33, max_points: int = 200_000):
-    """Median of (window point z-depth / new depth) over window points that land on valid new
-    depth with a ratio in [lo, hi] (same surface; occluded points mostly fall outside).
-    Uses Gaussian centres, which lie on surfaces, so it is unbiased (rendered depth blends
-    neighbouring splats and reads ~2% far on grazing ground, which would compound).
-    Returns (ratio or None, n)."""
-    if len(means) > max_points:
-        means = means[torch.randperm(len(means), device=means.device)[:max_points]]
-    B, H, W = depth.shape
-    ratios = []
-    for b, u, v, z, ok in _project(means, K, T, H, W):
-        d = depth[b, v, u]
-        r = z / d.clamp_min(1e-3)
-        ratios.append(r[ok & (d > 0) & (r > lo) & (r < hi)])
-    r = torch.cat(ratios)
-    return (float(r.median()) if len(r) else None), int(len(r))
-
-
 class Reconstructor:
     def __init__(self, source, style: SplatStyle = SplatStyle(), window: int = 30, radius: float | None = None,
                  persist: bool = True, max_range: float = 70.0, mask_dynamic: bool = True, edge_ratio: float | None = 1.2,
-                 color: str = "levels", fuse: bool = True, carve_tol: float = 0.2, keep_recent: int = 3,
-                 align: bool = False, align_strength: float = 0.7, align_clamp=(0.85, 1.18)):
+                 color: str = "levels", fuse: bool = True, carve_tol: float = 0.2, keep_recent: int = 3):
         """window: frames kept individually (the newest keep_recent of them blend on revisits).
         persist: frames leaving the window are merged into a persistent map instead of dropped, like
             the viewer's lidar trail, so everything the cameras have seen stays (the area behind the
@@ -212,22 +191,17 @@ class Reconstructor:
         radius: only return Gaussians within this distance (m) of the car; None returns everything.
         edge_ratio: drop depth-edge pixels (see edge_mask); None disables. Applied to camera-only
         sources (lidar depth is already edge-aware).
-        color: "raw" | "levels" (GPU, default) | "clahe" (OpenCV). Cosmetic only.
+        color: "raw" | "levels" (GPU auto-levels, default). Cosmetic only.
         fuse: before adding a frame, carve window Gaussians against the surface the current cameras
             observe (carve_mask): anything floating in front of it is always removed; other copies
             of that surface are removed once they are more than keep_recent frames old. Visible
             surfaces then come from the last few observations (which blend, averaging depth noise
             and softening seams); what has left the view is kept. Stops the window stacking many
-            slightly different copies of the same object (trees "fanning out").
-        align: rescale each new frame's depth towards the window it lands in (window_scale,
-            clamped to align_clamp, applied with exponent align_strength). Camera-only sources.
-            Off by default: on both segments it did not reduce per-camera scale variation vs lidar
-            (scripts/eval_fusion.py), so the variation is not a frame-global jitter."""
+            slightly different copies of the same object (trees "fanning out")."""
         self.source, self.style = source, style
         self.edge_ratio = edge_ratio
         self.color = color
         self.fuse, self.carve_tol, self.keep_recent = fuse, carve_tol, keep_recent
-        self.align, self.align_strength, self.align_clamp = align, align_strength, align_clamp
         self.last_depth = None
         self.window, self.radius, self.max_range = window, radius, max_range
         self.mask_dynamic = mask_dynamic
@@ -272,13 +246,7 @@ class Reconstructor:
         # the map is carved like a frame older than the whole window
         chunks = ([self.map] if self.map is not None and len(self.map["means"]) else []) + list(self.frames)
 
-        scale, n_carved = 1.0, 0
-        if self.frames and self.align and self.source.camera_only:
-            s_raw, n = window_scale(torch.cat([g["means"] for g in self.frames]), depth, batch.K, batch.T)
-            if s_raw is not None and n > 500:            # enough overlap with the window
-                scale = min(max(s_raw, self.align_clamp[0]), self.align_clamp[1]) ** self.align_strength
-                depth = depth * scale
-
+        n_carved = 0
         if chunks and self.fuse:
             ref = depth.clone()
             ref = torch.where(far & (ref == 0), torch.full_like(ref, self.max_range), ref)
@@ -303,8 +271,6 @@ class Reconstructor:
         rgb = batch.rgb
         if self.color == "levels":
             rgb = enhance_levels(torch.as_tensor(rgb, device=depth.device).float() / 255.0)
-        elif self.color == "clahe":
-            rgb = enhance_clahe(rgb)
         g = gaussians_from_depth(depth, rgb, batch.K, batch.T, self.style, stride=batch.stride)
         if self.mask_dynamic:
             dyn = moving_mask(g["means"], f.boxes, f.T_vehicle_to_world)
@@ -329,5 +295,5 @@ class Reconstructor:
         self.timing = {"depth_ms": (t1 - t0) * 1000, "build_ms": (t2 - t1) * 1000,
                        "n_gaussians": int(len(out["means"])), "frame_gaussians": int(len(g["means"])),
                        "map_gaussians": int(len(self.map["means"])) if self.map is not None else 0,
-                       "scale": scale, "carved": n_carved}
+                       "carved": n_carved}
         return out

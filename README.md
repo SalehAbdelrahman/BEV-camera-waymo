@@ -309,7 +309,7 @@ Known artefact: thin sky-coloured slivers at kerb and roof edges now persist unt
 
 **Rolling shutter.** Waymo's cameras read out *columns* over 44 ms: right to left on segment A, left to right on B. For the side cameras that is along the direction of travel, so at 6 m/s the camera centre moves ~0.26 m across one image, against a ~0.6 m baseline. Without correction, the left and right side cameras had opposite depth biases (−3.5% / +2.6%).
 
-[extract/extract_timing.py](extract/extract_timing.py) writes each image's trigger, shutter and readout times to `data/<segment>/image_timing.npz`. `SegmentDataset` turns those into a camera-centre offset per column (`CamView.centre_offset`), and the sweep uses it for both the current and earlier frames.
+[extract/extract_timing.py](extract/extract_timing.py) writes each image's trigger, shutter and readout times to `data/<segment>/image_timing.npz`. `SegmentDataset` attaches each image's velocity and readout timing to its `CamView` (`rs_velocity`, `rs_dt0`, `rs_dt1`). The sweep turns them into a camera-centre offset per column, for both the current and earlier frames.
 
 Median AbsRel improvements from the correction:
 
@@ -344,6 +344,7 @@ Median AbsRel improvements from the correction:
 - **Remaining outliers (7–11%):** about half are at object edges in the lidar, where the lidar itself is unreliable. Moving objects cause almost none.
 - **Next step:** stereo is accurate but sparse, and Metric3D is dense but its scale drifts per camera. [Stereo-anchored Metric3D](#stereo-anchored-metric3d-milestone-5-step-1) combines the two.
 - **Depth maps:** `out/stereo_depth_<seg>.jpg`.
+- **Why pixels are rejected:** `python scripts/stereo_coverage.py` → `out/stereo_coverage.md` (share of pixels per failed test, per camera) and `out/stereo_reasons_<seg>.jpg` (image, rejection reason, depth).
 
 **Rejected tuning** (`scripts/eval_stereo.py` variants):
 - fp16 cost volumes: no faster, and lost coverage.
@@ -353,30 +354,33 @@ Median AbsRel improvements from the correction:
 
 ## Stereo-anchored Metric3D (milestone 5, step 1)
 
-[wlr/anchor.py](wlr/anchor.py) `AnchoredSource` (source `anchored`) runs Metric3D and motion stereo on every frame and uses stereo to fix Metric3D's per-camera scale. Per camera:
+[wlr/anchor.py](wlr/anchor.py) `AnchoredSource` (source `anchored`) runs Metric3D and motion stereo on every frame and uses stereo to correct Metric3D. Per camera:
 1. **Scale this frame:** median of log(stereo / Metric3D) over pixels where both have depth (2–60 m). It needs at least 300 such pixels; otherwise the previous estimate stands (for example, when the car stops and stereo has no baseline).
 2. **Smoothing:** a running estimate in log space (EMA weight 0.3), clamped to 0.7–1.4, so one bad frame can't jerk the scale. It resets on a seek.
-3. **Fill:** Metric3D × scale everywhere, and stereo's own depth wherever stereo agrees with that within 15%.
+3. **Correction field:** the leftover per-pixel residual log(stereo / scaled Metric3D), outliers beyond ±30% dropped, is averaged with a Gaussian (σ = 8 stereo pixels) by normalised convolution. It fades back to 1 where stereo is sparse. Metric3D is multiplied by it, so stereo bends Metric3D's shape towards the measured geometry while Metric3D keeps its smoothness.
 
-Lidar is not used. The output keeps Metric3D's grid, stride and sky mask, so it's dense like Metric3D.
+Lidar is not used. The output keeps Metric3D's grid, stride and sky mask, so it's dense like Metric3D. The viewer's reconstruction panel shows the per-camera scales live.
 
 **Evaluated against lidar** (`python scripts/eval_anchor.py` → `out/anchor_eval.md`). One sequential pass per segment, scored on 38 frames. *Oracle* rescales each image by its own lidar median: the best any single scale per image can do.
 
 | | A: AbsRel median / mean | A: overlap disagreement | B: AbsRel median / mean | B: overlap disagreement |
 |---|---|---|---|---|
 | Metric3D as predicted | 0.054 / 0.087 | 0.065 | 0.087 / 0.133 | 0.115 |
-| scaled per frame | 0.044 / 0.079 | 0.053 | 0.066 / 0.105 | 0.090 |
-| scaled, smoothed | 0.046 / 0.080 | 0.054 | 0.067 / 0.104 | 0.090 |
-| **scaled, smoothed + stereo fill (default)** | **0.037 / 0.075** | **0.044** | **0.056 / 0.098** | **0.085** |
+| scale only | 0.046 / 0.080 | 0.054 | 0.067 / 0.104 | 0.090 |
+| scale + stereo pixels pasted in (rejected) | 0.037 / 0.075 | 0.044 | 0.056 / 0.098 | 0.085 |
+| **scale + correction field, σ 8 (default)** | **0.030 / 0.065** | **0.032** | **0.044 / 0.085** | **0.061** |
 | oracle lidar scale | 0.041 / 0.076 | 0.051 | 0.047 / 0.085 | 0.080 |
 
-Overlap disagreement is the median relative depth difference where neighbouring cameras see the same surface (`check_alignment.mono_stats`), i.e. the doubled surfaces in the map.
+Overlap disagreement is the median relative depth difference where neighbouring cameras see the same surface (`check_alignment.mono_stats`), i.e. the doubled surfaces in the map. σ 4 and 16 score within 0.001–0.007 of σ 8.
 
 **Findings:**
-- **Error:** down 31% on A and 36% on B. On A it beats the oracle, because the stereo fill corrects shape as well as scale.
-- **Seams:** down 32% on A and 26% on B. B's front camera, which read 8% long, now reads 0.998.
-- **Scale drift is real:** the lidar truth itself swings 0.65–1.18 frame to frame on B's side cameras. Heavier smoothing would lag behind it; per-frame and EMA 0.3 score about the same; the EMA guards against single-frame stereo failures.
-- **Cost:** stereo and Metric3D both run one after the other: 562 ms depth, **1.5 Hz** end to end on segment B, against 2.4 Hz for Metric3D alone (`out/trials/2026-12-03_2210_anchored`).
+- **Error:** down 44% on A and 49% on B, better than the lidar-oracle scale on both: the field corrects shape, not just scale.
+- **Seams:** down 51% on A and 47% on B.
+- **Why not paste stereo pixels in:** stereo's per-pixel noise tilts each surfel (normals come from neighbouring depths), which renders as pockmarks, and the steps between stereo and Metric3D pixels trip the depth-edge filter (+0.6–0.9 points of pixels removed). The field adds no edge loss.
+- **Scale drift is real:** the lidar truth itself swings 0.65–1.18 frame to frame on B's side cameras. Per-frame and EMA 0.3 score about the same; the EMA guards against single-frame stereo failures.
+- **Picture:** `python scripts/anchor_seams.py` → `out/anchor_seams_<seg>.jpg`, one frame from above, tinted by camera, Metric3D vs anchored.
+- **Cost:** stereo and Metric3D run one after the other: 537 ms depth, **1.5 Hz** end to end on segment B, against 2.3 Hz for Metric3D alone (`out/trials/2026-12-04_0017_anchored-field`). Stereo here skips its own sky mask (Metric3D's already removes the sky; saves ~25 ms).
+- **Visibility in chase videos:** a 5–15% depth correction moves surfaces 0.5–2 m. That is clear from above (`anchor_seams`) but modest from the chase camera: trees and parked cars hold together better, while the most visible camera-only artefacts, pale sky-coloured streaks on foliage and walls, are a separate problem that anchoring doesn't touch.
 
 ## Recording trials
 

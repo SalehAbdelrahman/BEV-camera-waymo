@@ -115,7 +115,7 @@ class MotionStereo:
                  max_baseline: float = 2.0, max_gap: int = 8, max_cost: float = 0.35,
                  uniqueness: float = 0.9, min_texture: float = 0.01, min_sweep: float = 12.0,
                  consistency: int = 2, single_max_cost: float = 0.2, rolling_shutter: bool = True,
-                 speckle_size: int = 100, speckle_diff: int = 16, half: bool = False, compile_: bool = True,
+                 speckle_size: int = 100, speckle_diff: int = 16, compile_: bool = True,
                  sky_mask: bool = True, device: str = "cuda"):
         """scale: working resolution relative to the loaded images (0.5 of 1/2-res = 1/4 full res).
         stride: Gaussian subsampling of the working grid (2 -> 1/8 full res like the other sources)."""
@@ -126,7 +126,7 @@ class MotionStereo:
         self.max_cost, self.uniqueness, self.min_texture, self.min_sweep = max_cost, uniqueness, min_texture, min_sweep
         self.consistency, self.single_max_cost = consistency, single_max_cost
         self.rolling_shutter = rolling_shutter
-        self.speckle_size, self.speckle_diff, self.half = speckle_size, speckle_diff, half
+        self.speckle_size, self.speckle_diff = speckle_size, speckle_diff
         _kernels(compile_)
         self.hist = {}                     # camera -> deque of (frame index, gray, K, T)
         self.last_index = None
@@ -168,9 +168,8 @@ class MotionStereo:
         Kt = torch.as_tensor(K, dtype=torch.float32, device=dev)
         rays = torch.stack([(u - Kt[0, 2]) / Kt[0, 0], (v - Kt[1, 2]) / Kt[1, 1], torch.ones_like(u)], -1)
 
-        dt = torch.float16 if self.half else torch.float32
-        m0 = ref.mean()
-        r = (ref - m0)[None, None].to(dt)                                   # centred: fp16-safe variances
+        m0 = ref.float().mean()
+        r = (ref.float() - m0)[None, None]                                  # centred: well-conditioned variances
         mu_r = _box(r, self.win)
         sd_r = (_box(r * r, self.win) - mu_r ** 2).clamp_min(0).sqrt()
         cost_sum = torch.zeros((self.n_planes, H, W), device=dev)
@@ -194,7 +193,7 @@ class MotionStereo:
             us, vs, inside = _PROJECT(depths, A, b, k0, s0, ks, ss, Ws, Hs)
             sweep = torch.maximum(sweep, torch.hypot(us[0] - us[-1], vs[0] - vs[-1]))
             grid = torch.stack([us / (Ws - 1) * 2 - 1, vs / (Hs - 1) * 2 - 1], -1)
-            warped = F.grid_sample((g - m0).to(dt)[None, None].expand(self.n_planes, 1, Hs, Ws), grid.to(dt),
+            warped = F.grid_sample((g.float() - m0)[None, None].expand(self.n_planes, 1, Hs, Ws), grid,
                                    mode="bilinear", padding_mode="border", align_corners=True)   # [D,1,H,W]
             c = _COST(warped, r, mu_r, sd_r, self.win)
             del warped, grid, us, vs

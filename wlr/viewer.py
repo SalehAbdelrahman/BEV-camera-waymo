@@ -243,6 +243,12 @@ class Viewer:
             self.md_recon.content = (f"**{name}** depth {t['depth_ms']:.0f} ms, build {t['build_ms']:.0f} ms  \n"
                                      f"{t['n_gaussians'] / 1e6:.2f} M Gaussians in window "
                                      f"({t['frame_gaussians'] / 1e3:.0f} k this frame)")
+            anchor = getattr(rec.source, "anchor", None)
+            if anchor is not None:                       # anchored: Metric3D scale per camera, from stereo
+                sc = anchor.scales()
+                self.md_recon.content += "  \nscale vs stereo: " + (", ".join(
+                    f"{c.replace('FRONT', 'F').replace('SIDE', 'S').replace('_LEFT', 'L').replace('_RIGHT', 'R')} "
+                    f"×{v:.2f}" for c, v in sc.items()) if sc else "waiting for stereo baseline")
 
     def _show_recon(self):
         if self.dd_recon.value == "off":

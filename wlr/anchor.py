@@ -9,8 +9,10 @@ metrically anchored by the vehicle poses. This source runs both and, per camera:
      needs min_px pixels, otherwise the previous estimate is kept.
   2. smoothing: l is blended into a per-camera running estimate (EMA in log space, weight ema),
      so one bad frame cannot jerk the scale; the result is clamped to `clamp`.
-  3. output: mono * exp(l). With fill=True, pixels where stereo has depth and agrees with the
-     scaled mono within fill_tol take the stereo depth instead (sharper geometry there).
+  3. output: mono * exp(l), then (fill="field", the default) multiplied by a smooth correction
+     field: the residual log(stereo / scaled mono) averaged with a Gaussian (sigma px) wherever
+     stereo has depth, fading back to 1 where stereo is sparse. Stereo bends Metric3D's shape
+     towards the measured geometry without its pixel noise.
 
 Camera-only: lidar is never touched.
 """
@@ -27,9 +29,16 @@ class StereoAnchor:
     """The alignment step alone, given a stereo and a mono DepthBatch of the same frame."""
 
     def __init__(self, ema: float = 0.3, min_px: int = 300, clamp=(0.7, 1.4), d_range=(2.0, 60.0),
-                 fill: bool = False, fill_tol: float = 0.15):
+                 fill: str = "none", fill_tol: float = 0.15, sigma: float = 8.0, field_tol: float = 0.3,
+                 density: float = 0.05):
+        """fill: "none" (scale only) | "pixel" (stereo depth replaces agreeing pixels; noisy: each
+        stereo pixel's error tilts its surfel) | "field" (smooth correction field, see _field).
+        sigma: field blur in stereo pixels. field_tol: residuals beyond +-field_tol are outliers.
+        density: local stereo coverage at which the field is applied at half strength."""
+        assert fill in ("none", "pixel", "field"), fill
         self.ema, self.min_px, self.clamp, self.d_range = ema, min_px, clamp, d_range
         self.fill, self.fill_tol = fill, fill_tol
+        self.sigma, self.field_tol, self.density = sigma, field_tol, density
         self.log_s = {}            # camera -> smoothed log-scale
         self.last = {}             # camera -> (raw log-scale this frame or None, n pixels)
 
@@ -62,7 +71,13 @@ class StereoAnchor:
                 self.log_s[c] = float(np.clip(self.log_s[c], lo, hi))
             s = float(np.exp(self.log_s.get(c, 0.0)))
             out[k] = dm_full * s
-            if self.fill:
+            if self.fill == "field":
+                res = torch.log(ds / (dm * s).clamp_min(1e-3))
+                okr = ok & (res.abs() < np.log1p(self.field_tol))
+                f = self._field(torch.where(okr, res, torch.zeros_like(res)), okr.float())
+                f = F.interpolate(f[None, None], size=dm_full.shape, mode="bilinear", align_corners=False)[0, 0]
+                out[k] = out[k] * torch.exp(f)
+            elif self.fill == "pixel":
                 # stereo onto the mono grid (nearest), keep it where it agrees with the scaled mono
                 Hm, Wm = dm_full.shape
                 yi = ((torch.arange(Hm, device=ds.device) + 0.5) * r - 0.5).round().long().clamp(0, hs - 1)
@@ -71,6 +86,19 @@ class StereoAnchor:
                 agree = (su > 0) & (out[k] > 0) & ((su / out[k].clamp_min(1e-3) - 1).abs() < self.fill_tol)
                 out[k] = torch.where(agree, su, out[k])
         return out
+
+    def _field(self, res: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        """Normalised convolution: Gaussian-weighted mean of the log residual around each pixel,
+        faded towards 0 (scale only) where stereo coverage is thin."""
+        r = int(3 * self.sigma)
+        x = torch.arange(-r, r + 1, device=res.device, dtype=torch.float32)
+        g = torch.exp(-0.5 * (x / self.sigma) ** 2)
+        g = g / g.sum()
+        st = torch.stack([res * w, w])[:, None]                       # [2,1,H,W]
+        st = F.conv2d(st, g.view(1, 1, 1, -1), padding=(0, r))
+        st = F.conv2d(st, g.view(1, 1, -1, 1), padding=(r, 0))
+        num, den = st[0, 0], st[1, 0]
+        return num / den.clamp_min(1e-6) * (den / (den + self.density))
 
     def scales(self) -> dict:
         return {c: float(np.exp(v)) for c, v in self.log_s.items()}
@@ -82,11 +110,12 @@ class AnchoredSource:
 
     camera_only = True
 
-    def __init__(self, mono: str = "metric3d-vit-s-fast", fill: bool = True, **anchor_kw):
+    def __init__(self, mono: str = "metric3d-vit-s-fast", fill: str = "field", **anchor_kw):
         from .stereo import MotionStereo
         self.name = "anchored"
         self.mono = MonoSource(mono)
-        self.stereo = MotionStereo()
+        self.stereo = MotionStereo(sky_mask=False)   # mono's sky mask already zeroes the sky; stereo is only
+                                                      # used where mono has depth
         self.anchor = StereoAnchor(fill=fill, **anchor_kw)
         self.stride = self.mono.stride
         self.last_index = None

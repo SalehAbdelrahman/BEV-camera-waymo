@@ -15,7 +15,6 @@ import time
 
 import cv2
 import numpy as np
-import torch
 
 from wlr import CAMERAS
 from wlr.dataset import SegmentDataset

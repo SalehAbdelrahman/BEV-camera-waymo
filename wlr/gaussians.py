@@ -14,7 +14,7 @@ sample its neighbours for free:
 
 build_gaussians() is the plain fixed-size isotropic version for raw points (the original look).
 """
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 
 import numpy as np
 import torch
@@ -31,9 +31,6 @@ class SplatStyle:
     max_aniso: float = 3.0     # cap in-plane elongation (grazing-angle ground gets very long otherwise)
     opacity: float = 0.95
     dedupe_voxel: float = 0.01  # merge points closer than this (a point can be seen by two cameras)
-
-    def with_(self, **kw) -> "SplatStyle":
-        return replace(self, **kw)
 
 
 def _dedupe(pts: torch.Tensor, rgb: torch.Tensor, voxel: float):

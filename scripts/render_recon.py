@@ -39,7 +39,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--segment", default="data/10526338824408452410_5714_660_5734_660")
     ap.add_argument("--cameras", nargs="+", default=list(CAMERAS), choices=CAMERAS)
-    ap.add_argument("--sources", nargs="+", default=["lidar", "stereo", "metric3d-vit-s-fast"])
+    ap.add_argument("--sources", nargs="+", default=["lidar", "stereo", "anchored", "metric3d-vit-s-fast"])
     ap.add_argument("--view", default="chase")
     ap.add_argument("--size", default="1280x720", help="individual videos (rendered at this size)")
     ap.add_argument("--compare-size", default="640x360", help="per tile in the side-by-side video")

@@ -12,10 +12,6 @@ except ImportError:            # optional dependency
     imageio_ffmpeg = None
 
 
-def h264_available() -> bool:
-    return imageio_ffmpeg is not None
-
-
 class VideoWriter:
     """write(rgb uint8 HxWx3); close(). crf: H.264 quality (lower = better; 17 ~ visually lossless)."""
 

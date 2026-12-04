@@ -1,7 +1,7 @@
-"""Does fusion (carving) and scale alignment help? Variants on the same depth, scored vs lidar.
+"""Does fusion (carving) help? Variants on the same depth, scored vs lidar.
 
 Per variant, over frames [0, N) of a segment, all cameras:
-  frame AbsRel    depth actually used for the new frame (after alignment) vs lidar
+  frame AbsRel    depth used for the new frame vs lidar
   scale std       std over time of each camera's median(used depth / lidar), averaged ("pulsing")
   window AbsRel   the whole window rendered from the current cameras vs lidar
                   (stacked, inconsistent copies of the same surface make this worse)
@@ -21,10 +21,10 @@ from wlr.dataset import SegmentDataset
 from wlr.recon import DepthBatch, MonoSource, Reconstructor
 from wlr.render import intrinsics, look_at, render, view_points
 
-VARIANTS = [  # label, window, fuse, keep_recent, align
-    ("old (w10)", 10, False, 1, False),
-    ("fuse keep1 (w30)", 30, True, 1, False),
-    ("fuse keep3 (w30)", 30, True, 3, False),
+VARIANTS = [  # label, window, fuse, keep_recent
+    ("old (w10)", 10, False, 1),
+    ("fuse keep1 (w30)", 30, True, 1),
+    ("fuse keep3 (w30)", 30, True, 3),
 ]
 
 
@@ -75,8 +75,8 @@ def main():
         for model in a.models:
             src = CachedSource(MonoSource(model))
             shots = []
-            for label, window, fuse, keep, align in VARIANTS:
-                rec = Reconstructor(src, window=window, fuse=fuse, keep_recent=keep, align=align)
+            for label, window, fuse, keep in VARIANTS:
+                rec = Reconstructor(src, window=window, fuse=fuse, keep_recent=keep)
                 fr_ar, win_ar, ratios, ngs, bms, row = [], [], {}, [], [], []
                 for i in range(n):
                     f = ds.frame(i)

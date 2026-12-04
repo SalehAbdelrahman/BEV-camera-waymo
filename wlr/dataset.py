@@ -28,12 +28,6 @@ class CamView:
     rs_dt0: float = 0.0
     rs_dt1: float = 0.0
 
-    def centre_offset(self, x):
-        """World offset of the camera centre for column fraction(s) x (rolling shutter)."""
-        if self.rs_velocity is None:
-            return np.zeros(np.shape(x) + (3,))
-        return np.multiply.outer(self.rs_dt0 + self.rs_dt1 * np.asarray(x, float), self.rs_velocity)
-
     @property
     def hw(self):
         return self.image.shape[:2]
@@ -172,7 +166,3 @@ class SegmentDataset:
             idx = np.random.default_rng(seed).choice(len(pts), max_points, replace=False)
             pts, rgb = pts[idx], rgb[idx]
         return pts, rgb
-
-    def dynamic_boxes(self, i: int, min_speed: float = 0.5):
-        """Lidar-synced boxes (vehicle frame) of objects moving faster than min_speed m/s."""
-        return [b["box"] for b in self.boxes[i] if np.hypot(*b["speed"]) >= min_speed]
