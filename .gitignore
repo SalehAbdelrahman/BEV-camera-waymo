@@ -7,3 +7,6 @@ __pycache__/
 .pytest_cache/
 *.ckpt
 *.pt
+
+# private notes (resume wording), kept out of the repo
+docs/resume_entry.md
