@@ -13,13 +13,18 @@ Per camera and frame (GPU, batched over depth planes):
      planes come from two per-pixel vectors.
   3. Cost: 1 - ZNCC over a win x win window (box filters), averaged over the sources that see
      the pixel. ZNCC tolerates exposure changes between frames.
-  4. Winner-take-all + parabola sub-plane refinement in inverse depth.
-  5. Rejected (depth 0): weak best match (cost > max_cost), ambiguous (another minimum more than
-     2 planes away within uniqueness of the best), textureless patch (std < min_texture), too
-     little parallax (the sweep moves the pixel < min_sweep px in every source), inconsistent
+  4. Semi-global matching (sgm=True): the cost volume is aggregated along 4 paths with penalties
+     p1 (one-plane step) and p2 (larger jump). Textureless pixels (std < min_texture) get a flat
+     cost, so the paths fill them from textured neighbours. All cameras share one batched scan,
+     replayed as a CUDA graph (sgm_aggregate_many).
+  5. Winner-take-all + parabola sub-plane refinement in inverse depth.
+  6. Rejected (depth 0): ambiguous (another minimum more than 2 planes away within uniqueness of
+     the best), too little parallax (the sweep moves the pixel < min_sweep px in every source),
+     range end, sky, speckles (connected islands < speckle_size px that differ from their
+     surroundings), and, for textured pixels, weak raw match (cost > max_cost) and inconsistent
      (a source that sees the whole sweep picks a plane more than `consistency` away from the
-     joint winner; with a single source the cost threshold is stricter instead), sky, and
-     speckles (connected islands < speckle_size px that differ from their surroundings).
+     joint winner; with a single source the cost threshold is stricter instead). With sgm=False
+     every pixel takes every test, textureless ones are rejected.
 
 Rolling shutter: Waymo's cameras read out COLUMNS right to left over ~44 ms. For the side
 cameras that is along the direction of travel, so at 6 m/s the camera centre moves ~0.26 m
@@ -36,16 +41,16 @@ import torch.nn.functional as F
 
 from .recon import DepthBatch, _pad_batch
 
-_PROJECT = _COST = None
+_PROJECT = _COST = _SGM_STEP = None
 
 
 def _kernels(compile_: bool):
     """torch.compile fuses the ~10 memory-bound elementwise passes over the [D,H,W] cost volume.
     Falls back to eager PyTorch if compilation is unavailable."""
-    global _PROJECT, _COST
+    global _PROJECT, _COST, _SGM_STEP
     if _PROJECT is not None:
         return
-    _PROJECT, _COST = _project, _cost
+    _PROJECT, _COST, _SGM_STEP = _project, _cost, _sgm_step
     if compile_:
         try:
             import torch._inductor.config as inductor_config
@@ -54,6 +59,7 @@ def _kernels(compile_: bool):
             inductor_config.compile_threads = 1
             _PROJECT = torch.compile(_project, dynamic=False)
             _COST = torch.compile(_cost, dynamic=False)
+            _SGM_STEP = torch.compile(_sgm_step, dynamic=False)
         except Exception as e:      # noqa: BLE001
             print(f"[stereo] torch.compile unavailable ({e}); running eager")
 
@@ -100,6 +106,95 @@ def _cost(warped, r, mu_r, sd_r, win: int):
     return (1 - zncc[:, 0].float()).clamp(0, 2)
 
 
+def _sgm_step(prev, c, p1, p2):
+    """One step along every SGM path at once. prev, c: [P,D,N] (paths, planes, pixels across the
+    scan). L(p,d) = C(p,d) + min(L(p-r,d), L(p-r,d+-1) + P1, min_k L(p-r,k) + P2) - min_k L(p-r,k)."""
+    m = prev.amin(1, keepdim=True)
+    big = torch.full_like(prev[:, :1], 1e4)
+    nb = torch.minimum(torch.cat([prev[:, 1:], big], 1), torch.cat([big, prev[:, :-1]], 1))
+    return c + torch.minimum(torch.minimum(prev, nb + p1), m + p2) - m
+
+
+class _SGMScan:
+    """SGM for B cost volumes [B,D,H,W] (zero-padded to a common H x W), captured once as a CUDA
+    graph and replayed: the scan is ~500 dependent steps, and launched one by one their CPU
+    overhead would dwarf the GPU work. Copy costs into .cost, call run(), read .S.
+
+    No data is rearranged per path: the vertical paths step over rows of the volume as it is, the
+    horizontal ones over rows of one transposed copy, and the reversed directions index from the
+    far end. Zero padding is harmless wherever a path meets it first: a flat cost adds no
+    preference, so the path effectively starts at the first real pixel. Path costs are stored in
+    fp16 (they stay below ~flat + P2, well within its resolution)."""
+
+    def __init__(self, B, D, H, W, device, p1: float, p2: float, dtype=torch.float16):
+        z = lambda *shape: torch.zeros(shape, device=device, dtype=dtype)
+        self.cost = z(B, D, H, W)
+        self.cost_t = z(B, D, W, H)
+        self.Lv = [z(B, D, H, W), z(B, D, H, W)]          # top->bottom, bottom->top
+        self.Lh = [z(B, D, W, H), z(B, D, W, H)]          # left->right, right->left (transposed)
+        self.S = torch.zeros((B, D, H, W), device=device)
+        self.p1 = torch.tensor(p1, device=device, dtype=dtype)
+        self.p2 = torch.tensor(p2, device=device, dtype=dtype)
+        self.graph = None
+        if str(device).startswith("cuda"):
+            s = torch.cuda.Stream()
+            s.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(s):
+                for _ in range(2):                   # warm-up (compilation) outside the capture
+                    self._scan()
+            torch.cuda.current_stream().wait_stream(s)
+            self.graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(self.graph):
+                self._scan()
+
+    def _scan(self):
+        step = _SGM_STEP or _sgm_step
+        self.cost_t.copy_(self.cost.transpose(2, 3))
+        for vol, (La, Lb) in ((self.cost, self.Lv), (self.cost_t, self.Lh)):
+            n = vol.shape[2]
+            La[:, :, 0].copy_(vol[:, :, 0])
+            Lb[:, :, n - 1].copy_(vol[:, :, n - 1])
+            for x in range(1, n):
+                La[:, :, x].copy_(step(La[:, :, x - 1], vol[:, :, x], self.p1, self.p2))
+                y = n - 1 - x
+                Lb[:, :, y].copy_(step(Lb[:, :, y + 1], vol[:, :, y], self.p1, self.p2))
+        self.S.copy_(self.Lv[0].float() + self.Lv[1] + (self.Lh[0].float() + self.Lh[1]).transpose(2, 3))
+
+    def run(self):
+        if self.graph is not None:
+            self.graph.replay()
+        else:
+            self._scan()
+
+
+_SCANS = {}
+
+
+def sgm_aggregate_many(costs, p1: float, p2: float, slots: int | None = None):
+    """Semi-global matching over 4 paths (left->right, right->left, top->bottom, bottom->top) for
+    several cost volumes at once. costs: list of [D,H_b,W_b] -> list of summed path costs.
+    slots: batch size the graph is built for (unused slots stay zero), so a frame where some camera
+    has no baseline reuses the same graph instead of capturing (and allocating) another."""
+    D = costs[0].shape[0]
+    H = max(c.shape[1] for c in costs)
+    W = max(c.shape[2] for c in costs)
+    B = max(slots or 0, len(costs))
+    key = (B, D, H, W, str(costs[0].device), p1, p2)
+    if key not in _SCANS:
+        _SCANS[key] = _SGMScan(B, D, H, W, costs[0].device, p1, p2)
+    sc = _SCANS[key]
+    sc.cost.zero_()
+    for i, c in enumerate(costs):
+        sc.cost[i, :, :c.shape[1], :c.shape[2]] = c
+    sc.run()
+    return [sc.S[i, :, :c.shape[1], :c.shape[2]] for i, c in enumerate(costs)]
+
+
+def sgm_aggregate(cost: torch.Tensor, p1: float, p2: float) -> torch.Tensor:
+    """sgm_aggregate_many for a single cost volume [D,H,W]."""
+    return sgm_aggregate_many([cost], p1, p2)[0]
+
+
 def _box(x: torch.Tensor, k: int) -> torch.Tensor:
     """k x k mean, separable (two 1-D passes: 2k instead of k^2 reads per pixel). Border windows
     average only the pixels inside the image, exactly like the 2-D version."""
@@ -115,7 +210,8 @@ class MotionStereo:
                  max_baseline: float = 2.0, max_gap: int = 8, max_cost: float = 0.55,
                  uniqueness: float = 0.9, min_texture: float = 0.01, min_sweep: float = 12.0,
                  consistency: int = 2, single_max_cost: float = 0.2, rolling_shutter: bool = True,
-                 speckle_size: int = 100, speckle_diff: int = 16, compile_: bool = True,
+                 speckle_size: int = 100, speckle_diff: int = 16, sgm: bool = True, p1: float = 0.2,
+                 p2: float = 2.0, flat_cost: float = 0.0, compile_: bool = True,
                  sky_mask: bool = True, device: str = "cuda"):
         """scale: working resolution relative to the loaded images (0.5 of 1/2-res = 1/4 full res).
         stride: Gaussian subsampling of the working grid (2 -> 1/8 full res like the other sources)."""
@@ -127,6 +223,7 @@ class MotionStereo:
         self.consistency, self.single_max_cost = consistency, single_max_cost
         self.rolling_shutter = rolling_shutter
         self.speckle_size, self.speckle_diff = speckle_size, speckle_diff
+        self.sgm, self.p1, self.p2, self.flat_cost = sgm, p1, p2, flat_cost
         _kernels(compile_)
         self.hist = {}                     # camera -> deque of (frame index, gray, K, T)
         self.last_index = None
@@ -155,12 +252,24 @@ class MotionStereo:
     def depth_one(self, ref: torch.Tensor, K: np.ndarray, T: np.ndarray, sources, rs=None) -> torch.Tensor:
         """Reference gray [H,W], K, T (cam->world); sources [(gray, K, T, rs)] -> depth [H,W] (0 = none).
         rs: rolling shutter (velocity [3], dt0, dt1) or None: the camera centre for column fraction x
-        is offset by velocity * (dt0 + dt1 x), for the reference and for every source."""
+        is offset by velocity * (dt0 + dt1 x), for the reference and for every source.
+        (__call__ runs _match for every camera, one batched SGM, then _decide.)"""
+        m = self._match(ref, K, T, sources, rs)
+        if m is None:
+            return self._no_depth(ref.shape)
+        agg = sgm_aggregate(m["sgm_in"], self.p1, self.p2) if self.sgm else m["raw"]
+        return self._decide(m, agg)
+
+    def _no_depth(self, shape):
+        self.last_reason = torch.full(shape, REASONS.index("no baseline"), dtype=torch.uint8, device=self.device)
+        return torch.zeros(shape, device=self.device)
+
+    def _match(self, ref, K, T, sources, rs=None):
+        """Plane sweep + ZNCC cost volume for one camera; None without sources."""
         dev = self.device
         H, W = ref.shape
         if not sources:
-            self.last_reason = torch.full((H, W), REASONS.index("no baseline"), dtype=torch.uint8, device=dev)
-            return torch.zeros((H, W), device=dev)
+            return None
         inv = torch.linspace(1 / self.d_max, 1 / self.d_min, self.n_planes, device=dev)   # [D]
         depths = 1 / inv
         v, u = torch.meshgrid(torch.arange(H, device=dev).float(), torch.arange(W, device=dev).float(),
@@ -202,7 +311,17 @@ class MotionStereo:
             k_src.append(torch.where(inside, c, torch.full_like(c, 9.0)).argmin(0))
             ok_src.append(inside.all(0))
         cost = torch.where(n_seen > 0, cost_sum / n_seen.clamp_min(1), torch.full_like(cost_sum, 2.0))
+        textured = sd_r[0, 0] >= self.min_texture
+        # SGM input: a flat patch's ZNCC is noise, so it gets no preference (flat_cost on every
+        # plane) and the paths carry depth in from textured neighbours instead
+        sgm_in = torch.where(textured, cost, torch.full_like(cost, self.flat_cost)) if self.sgm else None
+        return dict(raw=cost, sgm_in=sgm_in, textured=textured, sweep=sweep, k_src=k_src, ok_src=ok_src,
+                    inv=inv, n_sources=len(sources))
 
+    def _decide(self, m, cost):
+        """Winner-take-all on cost (the SGM sum, or the raw volume), refinement, rejection tests."""
+        dev = self.device
+        raw, textured, sweep, k_src, ok_src, inv = (m[k] for k in ("raw", "textured", "sweep", "k_src", "ok_src", "inv"))
         best, k = cost.min(0)                                               # [H,W]
         # sub-plane refinement (parabola through the neighbours) in inverse depth
         kc = k.clamp(1, self.n_planes - 2)
@@ -220,12 +339,25 @@ class MotionStereo:
         consistent = torch.ones_like(best, dtype=torch.bool)
         for ks, oks in zip(k_src, ok_src):  # every source that sees the whole sweep picks ~the same plane
             consistent &= ~oks | ((ks - k).abs() <= self.consistency)
-        tests = [sweep >= self.min_sweep,                                   # parallax
-                 sd_r[0, 0].float() >= self.min_texture,                    # texture
-                 best <= (self.single_max_cost if len(sources) == 1 else self.max_cost),   # match quality
-                 best <= self.uniqueness * second,                          # unambiguous
-                 (k > 0) & (k < self.n_planes - 1),                         # not pinned to the range ends
-                 consistent]
+        max_cost = self.single_max_cost if m["n_sources"] == 1 else self.max_cost
+        if self.sgm:
+            # SGM fills textureless pixels from their neighbours; the per-pixel tests (texture,
+            # raw match quality at the chosen plane, per-source agreement) apply where there is
+            # texture to test
+            raw_best = raw.gather(0, k[None])[0]
+            tests = [sweep >= self.min_sweep,
+                     torch.ones_like(textured),
+                     ~textured | (raw_best <= max_cost),
+                     best <= self.uniqueness * second,
+                     (k > 0) & (k < self.n_planes - 1),
+                     ~textured | consistent]
+        else:
+            tests = [sweep >= self.min_sweep,                               # parallax
+                     textured,                                              # texture
+                     best <= max_cost,                                      # match quality
+                     best <= self.uniqueness * second,                      # unambiguous
+                     (k > 0) & (k < self.n_planes - 1),                     # not pinned to the range ends
+                     consistent]
         reason = torch.zeros_like(k, dtype=torch.uint8)
         for code, t in enumerate(tests, start=1):
             reason = torch.where((reason == 0) & ~t, torch.full_like(reason, code), reason)
@@ -250,19 +382,25 @@ class MotionStereo:
         self.last_index = f.index
         cams = list(f.cams.values())
         t0 = time.perf_counter()
-        depths, rgbs, Ks, grays, reasons = [], [], [], [], []
+        depths, rgbs, Ks, grays, reasons, matches = [], [], [], [], [], []
         for cv in cams:
             g = _gray(cv.image, self.scale, self.device)
             K = cv.K.copy()
             K[:2] *= self.scale
             rs = _rs(cv) if self.rolling_shutter else None
-            d = self.depth_one(g, K, cv.T_cam_to_world, self._sources(cv.name, cv.T_cam_to_world), rs)
-            depths.append(d)
-            reasons.append(self.last_reason)
+            matches.append(self._match(g, K, cv.T_cam_to_world, self._sources(cv.name, cv.T_cam_to_world), rs))
             grays.append(g)
             Ks.append(K)
             h, w = g.shape
             rgbs.append(cv2.resize(cv.image, (w, h), interpolation=cv2.INTER_AREA))
+        # one SGM scan for every camera that has a cost volume (graph sized for all cameras)
+        have = [m for m in matches if m is not None]
+        aggs = iter(sgm_aggregate_many([m["sgm_in"] for m in have], self.p1, self.p2, slots=len(cams))
+                    if self.sgm and have else [m["raw"] for m in have])
+        for g, m in zip(grays, matches):
+            depths.append(self._no_depth(g.shape) if m is None else self._decide(m, next(aggs)))
+            reasons.append(self.last_reason)
+        del matches, have, aggs
         torch.cuda.synchronize()
         t1 = time.perf_counter()
         sky_all = None

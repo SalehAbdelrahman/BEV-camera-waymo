@@ -39,3 +39,29 @@ def test_no_baseline_no_depth():
     assert st._sources("FRONT", T_ref) == []             # no history at all
     D = st.depth_one(ref, K, T_ref, [(ref, K, T_ref, None)]).cpu().numpy()
     assert (D > 0).mean() < 0.01                          # zero parallax: every pixel rejected
+
+
+def test_sgm_fills_a_blank_band_that_local_matching_rejects():
+    """A wall with a 40 px textureless band (e.g. plain paint): local winner-take-all has nothing to
+    match there and rejects it; SGM carries the depth in from the textured sides."""
+    Z, f, b, H, W = 10.0, 300.0, 0.5, 120, 200
+    rng = np.random.default_rng(0)
+    tex = rng.random((H + 20, W + 200)).astype(np.float32)
+    k = np.ones(5) / 5
+    tex = np.apply_along_axis(lambda r: np.convolve(r, k, "same"), 1, tex)
+    tex = np.apply_along_axis(lambda c: np.convolve(c, k, "same"), 0, tex)
+    ox, d = 100, int(round(f * b / Z))
+    tex[:, ox + 80:ox + 120] = 0.5                       # the blank band, fixed on the wall
+    ref = tex[10:10 + H, ox:ox + W]
+    src = tex[10:10 + H, ox - d:ox - d + W]
+    K = np.array([[f, 0, (W - 1) / 2], [0, f, (H - 1) / 2], [0, 0, 1.0]])
+    T_src = np.eye(4)
+    T_src[0, 3] = -b
+    t = lambda a: torch.as_tensor(np.ascontiguousarray(a), device="cuda")
+    band = (slice(15, -15), slice(88, 112))              # the band's interior (beyond the 9x9 window)
+    kw = dict(sky_mask=False, compile_=False, speckle_size=0, n_src=1, d_min=2.0, d_max=60.0)
+    local = MotionStereo(sgm=False, **kw).depth_one(t(ref), K, np.eye(4), [(t(src), K, T_src, None)]).cpu().numpy()
+    semi = MotionStereo(sgm=True, **kw).depth_one(t(ref), K, np.eye(4), [(t(src), K, T_src, None)]).cpu().numpy()
+    assert (local[band] > 0).mean() < 0.1
+    assert (semi[band] > 0).mean() > 0.8
+    assert abs(np.median(semi[band][semi[band] > 0]) - Z) < 0.3

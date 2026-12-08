@@ -304,8 +304,9 @@ Known artefact: thin sky-coloured slivers at kerb and roof edges now persist unt
 **How it works:**
 - **Earlier frames:** up to 2 previous frames of the same camera whose centre moved 0.3–2.0 m. When the car stops there's no baseline, so no depth.
 - **Matching:** a plane sweep over 128 depths, uniform in inverse depth from 1.5 to 80 m, at 1/4 resolution. The cost is 1 − ZNCC over 9×9 windows.
-- **Picking a depth:** winner-take-all, then a parabola fit between neighbouring depths.
-- **Rejected pixels:** weak or ambiguous matches; textureless patches; too little parallax (the front camera's centre, where motion is along the optical axis); disagreement between the two earlier frames (more than 2 depths apart); sky; and small isolated speckles.
+- **Semi-global matching (SGM, default):** the cost volume is aggregated along 4 paths (left↔right, up↔down) with penalties P1 = 0.2 for a one-plane step and P2 = 2.0 for a larger jump. Textureless pixels get a flat cost, so they vote for nothing and the paths carry depth in from textured neighbours. All five cameras run through one batched scan, replayed as a CUDA graph with no per-path data reshuffling: ~40 ms for 5 cameras.
+- **Picking a depth:** winner-take-all on the aggregated cost, then a parabola fit between neighbouring depths.
+- **Rejected pixels:** ambiguous matches; too little parallax (the front camera's centre, where motion is along the optical axis); sky; small isolated speckles. Textured pixels must also match well on their own (raw cost ≤ 0.55) and agree between the two earlier frames (within 2 depths). `sgm=False` gives the old local matcher, which also rejects textureless patches.
 
 **Rolling shutter.** Waymo's cameras read out *columns* over 44 ms: right to left on segment A, left to right on B. For the side cameras that is along the direction of travel, so at 6 m/s the camera centre moves ~0.26 m across one image, against a ~0.6 m baseline. Without correction, the left and right side cameras had opposite depth biases (−3.5% / +2.6%).
 
@@ -359,7 +360,19 @@ Median AbsRel improvements from the correction:
 | all loosened (texture 0.005, cost 0.45, uniqueness 0.95, consistency 3) | 52.1% | 0.031 | 10.1% |
 | 2× resolution (1/2 full res) | 32.5% | 0.027 | 9.6% (727 ms) |
 
-**Why stereo is patchy:** the thresholds aren't the limit. With every test loosened, coverage rises only ~5 points. Each pixel is matched on its own 9×9 window (winner-take-all, no smoothness between neighbours), so a window with no detail has no right answer to find: plain road, blank walls, wet tarmac, moving foliage. Higher resolution makes it worse (32% vs 47%), because a fixed window then covers less detail. Filling those regions needs a method that propagates depth from textured neighbours, such as semi-global matching (what OpenCV's SGBM does) or the anchored source's correction field.
+**Why local stereo was patchy:** the thresholds aren't the limit. With every test loosened, coverage rises only ~5 points. Each pixel is matched on its own 9×9 window (winner-take-all, no smoothness between neighbours), so a window with no detail has no right answer to find: plain road, blank walls, wet tarmac, moving foliage. Higher resolution makes it worse (32% vs 47%), because a fixed window then covers less detail. Filling those regions needs a method that propagates depth from textured neighbours, such as semi-global matching (what OpenCV's SGBM does) or the anchored source's correction field.
+
+**Semi-global matching** (same evaluation; `sgm=True` is now the default):
+
+| config | coverage | median AbsRel | outliers | stereo ms / frame |
+|---|---|---|---|---|
+| local matching (max_cost 0.55) | 50.9% | 0.030 | 9.2% | 233 |
+| SGM P1 0.02, P2 0.3 | 66.3% | 0.030 | 9.4% | |
+| SGM P1 0.05, P2 0.5 | 66.8% | 0.030 | 9.1% | |
+| SGM P1 0.1, P2 1.0 | 67.1% | 0.030 | 8.8% | |
+| **SGM P1 0.2, P2 2.0 (default)** | **67.2%** | **0.030** | **8.5%** | **280** |
+
+Coverage of lidar pixels rises 51% → 67% at the same accuracy, and outliers drop. Over all pixels (`scripts/stereo_coverage.py`, segment A), valid depth goes 41% → 57%, "textureless" rejections 12% → 0%, and Gaussians per frame 72k → 107k. What remains is mostly sky (14%), the stop at the start of the segment (no baseline, 9%), and textured pixels where the two earlier frames disagree (7%: tree edges, kerbs). In the chase trial (`out/trials/2026-12-08_0155_sgm`, segment A) stereo now fills road, lawns and sidewalks and runs at 2.6 Hz end to end (285 ms depth). SGM costs +47 ms per frame after batching all cameras into one CUDA-graph scan (it was +165 ms camera by camera, and most of that was rearranging data, not the scan).
 
 **Rejected tuning** (`scripts/eval_stereo.py` variants):
 - fp16 cost volumes: no faster, and lost coverage.
