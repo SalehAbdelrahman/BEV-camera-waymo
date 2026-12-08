@@ -9,7 +9,7 @@ The live path runs per frame:
 4. gsplat renders them from a chase camera.
 
 Two references sit beside it:
-- **Motion stereo** is a classical baseline.
+- **Multi-view stereo (MVS)** is a classical baseline.
 - **Per-scene 3DGS** is the offline quality reference.
 
 Lidar is used **only for evaluation**.
@@ -22,8 +22,8 @@ Lidar is used **only for evaluation**.
 | 2. Segment player + viser viewer | done |
 | 3. Live mono-depth → Gaussians | done (dav2-small and metric3d-vit-s-fast, pluggable) |
 | 4. Multi-view stereo (MVS) baseline | done (`mvs` source; side cameras 2–4× more accurate than Metric3D where it returns depth) |
-| 5. Offline per-scene 3DGS | in progress (step 1 done: `anchored` source, Metric3D scaled per camera to stereo) |
-| 6. Evaluation (depth vs lidar, PSNR, Hz) | |
+| 5. Offline per-scene 3DGS | done (`anchored` source; camera-only per-scene 3DGS with rolling-shutter projection, 28.1 dB on held-out views) |
+| 6. Evaluation (depth vs lidar, PSNR, Hz) | done (`scripts/eval_final.py`, every method on the same held-out views) |
 
 ## Setup
 
@@ -426,10 +426,67 @@ Overlap disagreement is the median relative depth difference where neighbouring 
 - **Cost:** stereo and Metric3D run one after the other: 537 ms depth, **1.5 Hz** end to end on segment B, against 2.3 Hz for Metric3D alone (`out/trials/2026-12-04_0017_anchored-field`). Stereo here skips its own sky mask (Metric3D's already removes the sky; saves ~25 ms).
 - **Visibility in chase videos:** a 5–15% depth correction moves surfaces 0.5–2 m. That is clear from above (`anchor_seams`) but modest from the chase camera: trees and parked cars hold together better, while the most visible camera-only artefacts, pale sky-coloured streaks on foliage and walls, are a separate problem that anchoring doesn't touch.
 
+## Offline per-scene 3DGS (milestone 5, step 2)
+
+[wlr/splat.py](wlr/splat.py) trains a 3D Gaussian Splatting model of a whole segment with gsplat, as the quality reference the live path is measured against. It is **camera-only** like the live path:
+
+- **Initial points and depth prior** come from the live `anchored` source (one sequential pass, cached in `out/splat/<tag>/prior.pt`): every training frame's depth, unprojected, voxel-thinned to 800 k points, sized from the pixel footprint. A log-depth L1 against the same depth (weight 0.1 → 0.01) keeps forward-driving footage from collapsing into view-dependent billboards.
+- **Densification:** gsplat's MCMC strategy, capped at 2 M Gaussians (fits the 12 GB card at 4.5 GB). SH degree 3.
+- **Not in the photometric loss:** sky (SegFormer mask; rendered opacity there is pushed to 0) and moving objects (projected 3D boxes of labelled objects faster than 0.5 m/s, the same stand-in for a detector as the live `moving_mask`).
+- **Per-camera colour:** a learned 3×4 transform per camera, not per image, so it applies unchanged to held-out frames.
+- **Rolling shutter** (`--rs`): gsplat's 3DGUT projection with the pose at the first and last column read of each image (wlr.dataset's readout model). The direction convention was checked on a synthetic scene (`tests/test_splat.py` pins the pose order).
+- **Held out:** every 10th frame (offset 5), 20 frames × 5 cameras, never trained on.
+
+```bash
+python scripts/train_splat.py --name base          # ~45 min, RTX 3060
+python scripts/train_splat.py --name rs --rs       # ~55 min
+# -> out/splat/<tag>/<name>/{model.pt, train.log, test.json, test_views.jpg}
+python scripts/render_recon.py --sources 3dgs-rs anchored   # chase video of the trained model
+```
+
+Two things that went wrong first:
+- **MCMC noise in metres:** gsplat's position noise is `lr_means × noise_lr × covariance`. With the learning rate scaled by the 70 m scene and the covariance in m², the default noise grows with scale³ and shook the model apart (loss rising after 1 k iterations). `noise_lr` is now divided by scale².
+- **Leaning on the background:** trained over black, ~10% of static pixels stayed partly transparent and the model darkened their colour to match: 26.4 dB over black but 22.0 dB over grey, with halos along the sky line. Each step now composites over a random colour, so opacity has to be real: 27.2 dB over grey.
+
+| segment A, held-out views | PSNR dB | SSIM | depth AbsRel median | train | render / view |
+|---|---|---|---|---|---|
+| `base` (global shutter) | 27.22 | 0.797 | 0.036 | 45 min | 10 ms |
+| **`rs` (rolling-shutter projection)** | **28.12** | **0.821** | **0.034** | 55 min | 23 ms |
+
+Rolling-shutter projection gains 0.9 dB, on every camera (+0.6 to +1.3 dB); the side cameras move ~0.26 m during a readout.
+
+## Evaluation (milestone 6)
+
+`python scripts/eval_final.py` scores every method the same way on segment A's held-out frames → `out/final_eval_105263.md`, `out/final_views_105263.jpg`.
+
+- **Live sources** step through every other frame as they would live (raw colour, no cosmetic levels). At a held-out frame their map, built **only from earlier frames**, is rendered into that frame's five cameras: next-frame view synthesis.
+- **3DGS** renders the same cameras. It is offline: it has seen the frames on both sides.
+- **PSNR / SSIM** on static non-sky pixels (moving-object boxes and the sky mask excluded); pixels a map leaves empty show the grey background and count against it.
+- **Depth:** rendered depth vs the lidar returns in the image (1–80 m) where the render is opaque.
+- **Speed:** live = depth + build per frame (render adds ~10 ms at 1280×720); 3DGS = training time and render per view.
+
+| method | PSNR dB | SSIM | depth AbsRel median / mean | d1 | speed |
+|---|---|---|---|---|---|
+| **3DGS `rs`** (offline, camera-only) | **28.12** | **0.821** | 0.034 / 0.083 | 0.928 | 55 min training, 23 ms / view |
+| 3DGS `base` (offline, camera-only) | 27.22 | 0.797 | 0.036 / 0.087 | 0.924 | 45 min training, 10 ms / view |
+| **anchored Metric3D** (live) | **23.36** | 0.657 | 0.037 / 0.075 | 0.918 | 640 ms / frame (1.6 Hz) |
+| Metric3D fast (live) | 23.09 | 0.651 | 0.056 / 0.093 | 0.898 | 381 ms (2.6 Hz) |
+| MVS (live) | 22.56 | 0.642 | 0.039 / 0.094 | 0.887 | 347 ms (2.9 Hz) |
+| DAv2-small (live) | 21.98 | 0.629 | 0.126 / 0.208 | 0.696 | 223 ms (4.5 Hz) |
+| lidar (live, reference, not camera-only) | 20.05 | 0.602 | **0.010 / 0.032** | **0.966** | 115 ms (8.7 Hz) |
+
+**Findings:**
+- **Offline vs live:** the per-scene 3DGS is ~4.8 dB above the best live source. Its depth is about as good as `anchored` (0.034 vs 0.037 median), so the gap is appearance: the live surfels carry one frame's colour each and can't model view-dependent effects or sub-pixel detail, while the optimised model fits every view jointly.
+- **Anchoring pays off in the map, not just per frame:** `anchored` has the best live depth (0.037, vs 0.056 for Metric3D) and the best live PSNR. MVS's depth is as accurate where it has it, but its holes lower its PSNR.
+- **Lidar has the best geometry and the worst PSNR:** the top lidar beam points only a few degrees above horizontal, so its returns cover the lower part of each image and nearby trees, roofs and the upper image stay empty. Accurate geometry alone doesn't make good views.
+- **Depth model choice matters most for geometry:** DAv2 is 3.4× worse than anchored on depth but only 1.4 dB lower on PSNR: a next-frame view is forgiving of depth error, a map seen from the chase camera is not.
+- **But not from the chase camera** (`out/trials/2026-12-08_0622_final-3dgs`): the 3DGS is fitted to the five camera views, and the chase camera sits above and behind them. The cameras see the road at grazing angles, so its Gaussians stretch along the viewing rays and look streaky from above, and space behind the start of the drive, which no camera saw, holds large dark Gaussians. The live surfels are flattened onto the measured surface (plane correction) and hold up better from above. A held-out *camera* view rewards the 3DGS; a view far from every camera doesn't. Its per-camera colour transforms are baked into the SH coefficients for virtual views (`SplatModel.gaussians`); without that the chase view was washed out.
+- **Speed:** every camera-only live source runs at 1.6–4.5 Hz end to end on the RTX 3060; the 3DGS needs ~1 h per 20 s segment and renders at 40–100 views/s once trained.
+
 ## Recording trials
 
 ```bash
-python scripts/record_trial.py --name my-change            # both segments, chase view, ~10 min
+python scripts/record_trial.py --name my-change            # segment A, chase view
 python scripts/record_trial.py --name quick --segments A --frames 0:60
 python scripts/record_trial.py --name views --views chase "low chase"
 ```
@@ -439,7 +496,7 @@ This writes `out/trials/<date>_<time>_<name>/` with these subfolders:
 | Folder | Contents |
 |---|---|
 | `compare/` | Side-by-side video of all sources, plus a contact sheet |
-| `lidar/`, `dav2-small/`, `metric3d-vit-s-fast/` | Individual videos |
+| `lidar/`, `mvs/`, `anchored/`, `dav2-small/`, `metric3d-vit-s-fast/`, `3dgs-<name>/` | Individual videos (`--sources 3dgs-rs ...` adds a trained 3DGS) |
 | `timing/` | Timing tables |
 
 The folder also gets `trial.md` (commit, settings, encoder, timings, file list) and `run.log`.
@@ -474,7 +531,7 @@ pip install imageio-ffmpeg     # recommended for trial videos
 - **Calibration check** on segment `10526338824408452410`, frame 0, at full resolution:
   - Far points (>40 m): our pinhole + distortion model matches Waymo's projection within **1.6–2.9 px**.
   - Close range: errors up to ~20 px. This is rolling shutter, and it's largest on the side cameras, which see sideways motion.
-  - Effect on reconstruction: side-camera points may be misplaced by ~0.2–0.3 m until per-row pose interpolation is added.
+  - Effect on reconstruction: side-camera points would be misplaced by ~0.2–0.3 m. MVS gives each image column its own camera centre, and the 3DGS uses gsplat's rolling-shutter projection (+0.9 dB).
 - **Player busy-spin (fixed):** at the end of a non-looping segment the prefetch thread used to spin without waiting, starving the render loop. Real-time runs took 23 s for a 20 s segment until this was fixed.
 - **gsplat 1.5.3 bug:** `rasterization(..., backgrounds=...)` fails a shape assertion in its default packed mode. `wlr.render.render` composites the background from the returned alpha instead.
 

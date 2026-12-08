@@ -212,11 +212,25 @@ class SplatModel:
         A = self.color[self.cameras.index(cam)]
         return img @ A[:, :3].T + A[:, 3]
 
-    def gaussians(self) -> dict:
+    @torch.no_grad()
+    def gaussians(self, cam: str | None = "mean") -> dict:
+        """Gaussians for wlr.render.render (SH colours).
+
+        cam: bake that camera's colour transform into the SH coefficients ("mean" = the average of
+        all cameras, for virtual views such as the chase camera; None = raw). Exact (up to gsplat's
+        clamp of negative per-Gaussian colours), because the
+        rendered colour is linear in the coefficients: A (sum_k Y_k c_k + 0.5) + b alpha
+        = sum_k Y_k (A c_k) + (A 0.5 + b) alpha. Without it the chase view is washed out (the
+        learned transforms scale colour by ~0.7)."""
         p = self.params
+        sh = torch.cat([p["sh0"], p["shN"]], 1).clone()
+        if cam is not None:
+            A = self.color.mean(0) if cam == "mean" else self.color[self.cameras.index(cam)]
+            sh = sh @ A[:, :3].T
+            sh[:, 0] += (A[:, :3] @ torch.full((3,), 0.5, device=sh.device) + A[:, 3] - 0.5) / 0.28209479177387814
         return {"means": p["means"].detach(), "quats": F.normalize(p["quats"].detach(), dim=-1),
                 "scales": torch.exp(p["scales"].detach()), "opacities": torch.sigmoid(p["opacities"].detach()),
-                "colors": torch.cat([p["sh0"], p["shN"]], 1).detach()}
+                "colors": sh.detach()}
 
     def state_dict(self):
         return {"params": {k: v.detach().cpu() for k, v in self.params.items()},

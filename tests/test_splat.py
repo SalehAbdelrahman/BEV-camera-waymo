@@ -42,3 +42,28 @@ def test_ssim_identity_and_test_split():
     assert _ssim_map(x, x).mean() == pytest.approx(1.0, abs=1e-4)
     assert _ssim_map(x, torch.rand(1, 3, 32, 32)).mean() < 0.5
     assert held_out_frames(30, 10) == [5, 15, 25]
+
+
+def test_baked_colour_matches_transform_after_render():
+    """gaussians(cam) bakes the camera colour transform into SH: rendering the baked model equals
+    rendering raw and applying the transform (with alpha-weighted offset)."""
+    from wlr.render import render  # noqa: F401  (gsplat import check)
+    from wlr.splat import SplatModel
+    torch.manual_seed(0)
+    n = 200
+    m = SplatModel(torch.randn(n, 3) + torch.tensor([0, 0, 8.0]), 0.3 + 0.4 * torch.rand(n, 3), torch.full((n,), 0.3), ["FRONT"])
+    m.params["shN"].data.normal_(0, 0.01)
+    m.color.data = torch.tensor([[[0.7, 0.1, 0.0, 0.05], [0.0, 0.8, -0.1, 0.1], [0.05, 0.0, 0.9, -0.02]]], device="cuda")
+    cv = _cam()
+    cv.T_cam_to_world = np.eye(4)
+    with torch.no_grad():
+        rgb, _, alpha, _ = m.render(cv)                       # raw render + transform (on alpha-weighted colour)
+        g = m.gaussians("FRONT")
+        from gsplat import rasterization
+        K = torch.as_tensor(cv.K, dtype=torch.float32, device="cuda")[None]
+        out, a2, _ = rasterization(g["means"], g["quats"], g["scales"], g["opacities"], g["colors"],
+                                   torch.eye(4, device="cuda")[None], K, 100, 80, sh_degree=3, packed=False)
+    A = m.color[0]
+    # render() applies A to the alpha-premultiplied colour, so its offset is b, the baked one b * alpha
+    expect = rgb - A[:, 3] + A[:, 3] * alpha[..., None]
+    assert (out[0] - expect).abs().max() < 2e-3, float((out[0] - expect).abs().max())
