@@ -1,6 +1,7 @@
 """Record a trial: chase videos of every depth source on every segment, filed in one folder.
 
-    python scripts/record_trial.py --name persistent-map
+    python scripts/record_trial.py --name persistent-map              # segment A
+    python scripts/record_trial.py --name both --segments A B
     python scripts/record_trial.py --name quick --segments A --frames 0:60
     python scripts/record_trial.py --name low --views chase "low chase"
 
@@ -46,7 +47,7 @@ def git(*args) -> str:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--name", default="trial", help="folder suffix")
-    ap.add_argument("--segments", nargs="+", default=["A", "B"], help="A, B or data/<segment> paths")
+    ap.add_argument("--segments", nargs="+", default=["A"], help="A, B or data/<segment> paths")
     ap.add_argument("--views", nargs="+", default=["chase"], help='e.g. chase "low chase" top-down')
     ap.add_argument("--sources", nargs="+", default=SOURCES)
     ap.add_argument("--frames", default=None, help="start:stop, e.g. 0:60 for a quick trial")

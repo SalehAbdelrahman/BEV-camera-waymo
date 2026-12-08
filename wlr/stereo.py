@@ -112,7 +112,7 @@ class MotionStereo:
 
     def __init__(self, scale: float = 0.5, stride: int = 2, n_planes: int = 128, d_min: float = 1.5,
                  d_max: float = 80.0, win: int = 9, n_src: int = 2, min_baseline: float = 0.3,
-                 max_baseline: float = 2.0, max_gap: int = 8, max_cost: float = 0.35,
+                 max_baseline: float = 2.0, max_gap: int = 8, max_cost: float = 0.55,
                  uniqueness: float = 0.9, min_texture: float = 0.01, min_sweep: float = 12.0,
                  consistency: int = 2, single_max_cost: float = 0.2, rolling_shutter: bool = True,
                  speckle_size: int = 100, speckle_diff: int = 16, compile_: bool = True,

@@ -346,6 +346,21 @@ Median AbsRel improvements from the correction:
 - **Depth maps:** `out/stereo_depth_<seg>.jpg`.
 - **Why pixels are rejected:** `python scripts/stereo_coverage.py` → `out/stereo_coverage.md` (share of pixels per failed test, per camera) and `out/stereo_reasons_<seg>.jpg` (image, rejection reason, depth).
 
+**Threshold sweep** (`python scripts/eval_stereo.py --segments A --no-mono --set max_cost=0.55`, one change per run; segment A, 20 frames; coverage = share of lidar pixels with stereo depth, outliers = error > 25%):
+
+| change | coverage | median AbsRel | outliers |
+|---|---|---|---|
+| old defaults (max_cost 0.35) | 47.2% | 0.029 | 8.8% |
+| min_texture 0.01 → 0 (texture test off) | 48.1% | 0.030 | 9.1% |
+| **max_cost 0.35 → 0.55 (new default)** | **50.9%** | **0.030** | **9.2%** |
+| uniqueness 0.9 → 1.0 (test off) | 48.3% | 0.030 | 9.7% |
+| consistency 2 → 4 planes | 47.8% | 0.030 | 9.1% |
+| speckle filter off | 50.4% | 0.031 | 12.1% |
+| all loosened (texture 0.005, cost 0.45, uniqueness 0.95, consistency 3) | 52.1% | 0.031 | 10.1% |
+| 2× resolution (1/2 full res) | 32.5% | 0.027 | 9.6% (727 ms) |
+
+**Why stereo is patchy:** the thresholds aren't the limit. With every test loosened, coverage rises only ~5 points. Each pixel is matched on its own 9×9 window (winner-take-all, no smoothness between neighbours), so a window with no detail has no right answer to find: plain road, blank walls, wet tarmac, moving foliage. Higher resolution makes it worse (32% vs 47%), because a fixed window then covers less detail. Filling those regions needs a method that propagates depth from textured neighbours, such as semi-global matching (what OpenCV's SGBM does) or the anchored source's correction field.
+
 **Rejected tuning** (`scripts/eval_stereo.py` variants):
 - fp16 cost volumes: no faster, and lost coverage.
 - 96 depths: +outliers.

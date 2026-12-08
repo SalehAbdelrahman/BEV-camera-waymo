@@ -10,6 +10,7 @@ live. Metrics on lidar pixels (1-80 m):
   metric3d   the live mono preset on the SAME pixels, and on all pixels
 """
 import argparse
+import inspect
 import os
 import time
 
@@ -45,9 +46,16 @@ def main():
     ap.add_argument("--frames", type=int, default=20)
     ap.add_argument("--warmup", type=int, default=4)
     ap.add_argument("--out", default="out/stereo_eval.md")
+    ap.add_argument("--set", nargs="*", default=[], metavar="KEY=VALUE",
+                    help="MotionStereo overrides, e.g. max_cost=0.5 uniqueness=0.95 (threshold sweeps)")
+    ap.add_argument("--no-mono", action="store_true", help="skip the Metric3D columns (faster sweeps)")
+    ap.add_argument("--no-vis", action="store_true", help="don't write the depth picture")
     a = ap.parse_args()
-    stereo = MotionStereo()
-    mono = MonoSource("metric3d-vit-s-fast")
+    defaults = {k: p.default for k, p in inspect.signature(MotionStereo).parameters.items()}
+    kw = {k: (v.lower() in ("1", "true") if isinstance(defaults[k], bool) else type(defaults[k])(v))
+          for k, v in (x.split("=", 1) for x in a.set)}
+    stereo = MotionStereo(**kw)
+    mono = None if a.no_mono else MonoSource("metric3d-vit-s-fast")
     md = ["| segment | camera | coverage | stereo AbsRel (median / mean) | stereo d1 | metric3d AbsRel same px (median / mean) | metric3d d1 same px | metric3d AbsRel all px (median) |",
           "|---|---|---|---|---|---|---|---|"]
     for seg in a.segments:
@@ -64,7 +72,7 @@ def main():
             t = time.perf_counter()
             sb = stereo(f)
             ms.append((time.perf_counter() - t) * 1000)
-            mb = mono(f)
+            mb = mono(f) if mono is not None else sb
             sd, md_ = sb.depth.cpu().numpy(), mb.depth.cpu().numpy()
             for k, c in enumerate(f.cams):
                 uv, zl = ds.lidar_depth(fi, c)
@@ -79,7 +87,7 @@ def main():
                 okm = cov & (zm > 0)
                 acc[c]["m_same"].append(np.stack([zm[okm], zl[okm]], 1))
                 acc[c]["m_all"].append(np.stack([zm[zm > 0], zl[zm > 0]], 1))
-            if vis is None and fi >= frames[len(frames) // 3] and (sd > 0).mean() > 0.15:
+            if vis is None and not a.no_vis and fi >= frames[len(frames) // 3] and (sd > 0).mean() > 0.15:
                 rows = []
                 for k, c in enumerate(f.cams):
                     h, w = (np.array(f.cams[c].image.shape[:2]) * 0.5).astype(int)
