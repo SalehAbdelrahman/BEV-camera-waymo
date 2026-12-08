@@ -239,6 +239,7 @@ Each frame goes through:
 | Source (`make_source`) | Type | |
 |---|---|---|
 | `metric3d-vit-s-fast` | Camera-only, default | |
+| `da3-metric` | Camera-only | Depth Anything 3 metric, optional install ([below](#depth-anything-3-after-milestone-6)) |
 | `dav2-small` | Camera-only | |
 | `metric3d-vit-s` | Camera-only | Native resolution, slower |
 | `lidar` | Reference | Not camera-only |
@@ -482,6 +483,40 @@ Rolling-shutter projection gains 0.9 dB, on every camera (+0.6 to +1.3 dB); the 
 - **Depth model choice matters most for geometry:** DAv2 is 3.4× worse than anchored on depth but only 1.4 dB lower on PSNR: a next-frame view is forgiving of depth error, a map seen from the chase camera is not.
 - **But not from the chase camera** (`out/trials/2026-12-08_0622_final-3dgs`): the 3DGS is fitted to the five camera views, and the chase camera sits above and behind them. The cameras see the road at grazing angles, so its Gaussians stretch along the viewing rays and look streaky from above, and space behind the start of the drive, which no camera saw, holds large dark Gaussians. The live surfels are flattened onto the measured surface (plane correction) and hold up better from above. A held-out *camera* view rewards the 3DGS; a view far from every camera doesn't. Its per-camera colour transforms are baked into the SH coefficients for virtual views (`SplatModel.gaussians`); without that the chase view was washed out.
 - **Speed:** every camera-only live source runs at 1.6–4.5 Hz end to end on the RTX 3060; the 3DGS needs ~1 h per 20 s segment and renders at 40–100 views/s once trained.
+
+## Depth Anything 3 (after milestone 6)
+
+[wlr/da3.py](wlr/da3.py) adds Depth Anything 3 (ByteDance Seed, Nov 2025) as two sources: `da3-metric` (DA3METRIC-LARGE through the usual `MonoSource`) and `anchored-da3` (the same, scaled and corrected by MVS like `anchored`). It is an optional install (see the module docstring: `pip install --no-deps` from a clone plus five small packages; the upstream package pulls xformers/open3d/moviepy otherwise). Our own pre-processing replaces the upstream one, which centre-crops a mixed-size batch to the smallest image and cut the front cameras' top and bottom off.
+
+**Per-frame depth vs lidar** (`python scripts/bench_da3.py` → `out/da3_bench.md`, segment A, every 10th frame):
+
+| source | AbsRel median / mean | d1 | scale ± frame-to-frame drift | ms / frame |
+|---|---|---|---|---|
+| Metric3D fast (live default) | 0.054 / 0.086 | 0.921 | 0.998 ± 0.040 | 297 |
+| **DA3 metric** (no calibration) | **0.048** / 0.090 | **0.938** | 1.013 ± **0.028** | 308 |
+| anchored (Metric3D + MVS) | 0.030 / 0.065 | 0.938 | 0.991 ± 0.019 | 552 |
+| **anchored DA3** | **0.029** / 0.071 | **0.947** | 0.993 ± **0.017** | 561 |
+| DA3-LARGE-1.1, posed (rejected) | 0.068 / 0.188 | 0.781 | 0.992 ± 0.260 | 1727 |
+| DA3-BASE, posed (rejected) | 0.103 / 0.223 | 0.702 | 0.993 ± 0.285 | 717 |
+| DA3-SMALL, posed (rejected) | 0.244 / 0.333 | 0.490 | 1.149 ± 0.376 | 341 |
+
+**Held-out views** (`eval_final.py`, as in milestone 6):
+
+| source | PSNR dB | depth AbsRel median | d1 |
+|---|---|---|---|
+| Metric3D fast | 23.09 | 0.056 | 0.898 |
+| DA3 metric | 22.73 | **0.045** | **0.937** |
+| anchored | 23.36 | 0.037 | 0.918 |
+| anchored DA3 | 22.89 | 0.037 | **0.944** |
+| anchored, 120 m range | 23.50 | 0.037 | 0.918 |
+| anchored DA3, 120 m range | 23.38 | 0.037 | 0.944 |
+
+**Findings:**
+- **Better monocular depth out of the box:** DA3 metric beats Metric3D fast on median error (−11%), d1 and scale drift (−30%) at the same speed, with no per-resolution calibration. Its mean error is slightly higher (more large outliers), and it is worse on the FRONT camera (0.064 vs 0.052) while better on the four others.
+- **Anchoring levels the field:** with the MVS correction field both land at ~0.03 median AbsRel. Stereo fixes most of what separates the monocular models, so the anchored default doesn't need DA3; DA3 is the better choice wherever stereo is unavailable (car stopped, no baseline).
+- **The PSNR dip is the 70 m range cut, not worse geometry:** on three sampled frames DA3 places 0.4–3.2 points more of the FRONT image beyond 70 m (the far end of the street), which the live map drops and the evaluation counts as grey background. With a 120 m cut anchored DA3 gains 0.5 dB (Metric3D 0.1 dB) and the two are within 0.12 dB.
+- **Posed multi-view DA3 isn't viable live:** fed the current frame plus two earlier ones with our poses, the any-view models' depth is consistent across views but its scale only comes from aligning their predicted poses to ours, which swings 26–38% frame to frame on a forward-driving car. Depth in the normalised input-pose units isn't metric either. LARGE-1.1 also takes 1.7 s per frame.
+- **Visible in the chase view** (`out/trials/2026-12-08_1532_da3`): unanchored Metric3D fast leaves long pale streaks along lawn and kerb edges (stretched depth-edge surfels); DA3 metric's edges are cleaner. Anchored and anchored DA3 look alike, as the numbers say. Speed is the same: 2.5 Hz unanchored, 1.5 Hz anchored, end to end.
 
 ## Recording trials
 

@@ -150,6 +150,8 @@ MODELS = {
     "metric3d-vit-s-fast": lambda: Metric3DV2("vit-s", dtype=torch.float16, input_size=(448, 784),
                                               iters=2, calibrated=True),
     "metric3d-vit-l": lambda: Metric3DV2("vit-l"),
+    # Depth Anything 3 metric (wlr/da3.py; optional install): better than Metric3D fast, same speed
+    "da3-metric": lambda: __import__("wlr.da3", fromlist=["DA3Metric"]).DA3Metric(),
 }
 
 

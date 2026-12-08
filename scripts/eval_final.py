@@ -40,7 +40,8 @@ BG = (0.5, 0.5, 0.5)
 VIEW_FRAME_CAMS = ("FRONT", "SIDE_LEFT")
 LABEL = {"lidar": "lidar (reference, not camera-only)", "mvs": "MVS (camera-only)",
          "anchored": "anchored Metric3D (camera-only)", "metric3d-vit-s-fast": "Metric3D fast (camera-only)",
-         "dav2-small": "DAv2-small (camera-only)"}
+         "dav2-small": "DAv2-small (camera-only)", "da3-metric": "Depth Anything 3 metric (camera-only)",
+         "anchored-da3": "anchored DA3 metric (camera-only)"}
 
 
 class Scorer:
@@ -75,9 +76,9 @@ class Scorer:
 
 
 @torch.no_grad()
-def eval_live(ds, data, name):
+def eval_live(ds, data, name, max_range=70.0):
     src = make_source(name, ds)
-    rec = Reconstructor(src, color="raw")
+    rec = Reconstructor(src, color="raw", max_range=max_range)
     sc = Scorer(ds, data)
     test = set(data.test)
     ms, g = [], None
@@ -129,6 +130,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--segment", default="A")
     ap.add_argument("--sources", nargs="*", default=["lidar", "mvs", "anchored", "metric3d-vit-s-fast", "dav2-small"])
+    ap.add_argument("--max-range", type=float, default=70.0, help="live map depth cut (m); 70 is the live default")
+    ap.add_argument("--tag", default="", help="suffix for result keys, e.g. @120")
     ap.add_argument("--splat", nargs="*", default=["base"], help="trained model names under out/splat/<tag>/")
     a = ap.parse_args()
     ds = SegmentDataset(SEGS.get(a.segment, a.segment), downscale=2)
@@ -142,8 +145,9 @@ def main():
         print(f"3dgs-{name}: {res[f'3dgs-{name}']['psnr']:.2f} dB ({time.perf_counter() - t0:.0f} s)", flush=True)
     for name in a.sources:
         t0 = time.perf_counter()
-        res[name], views[name] = eval_live(ds, data, name)
-        print(f"{name}: {res[name]['psnr']:.2f} dB ({time.perf_counter() - t0:.0f} s)", flush=True)
+        key = name + a.tag
+        res[key], views[key] = eval_live(ds, data, name, a.max_range)
+        print(f"{key}: {res[key]['psnr']:.2f} dB ({time.perf_counter() - t0:.0f} s)", flush=True)
         json.dump(res, open(jpath, "w"), indent=1)
     json.dump(res, open(jpath, "w"), indent=1)
 

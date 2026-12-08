@@ -112,7 +112,7 @@ class AnchoredSource:
 
     def __init__(self, mono: str = "metric3d-vit-s-fast", fill: str = "field", **anchor_kw):
         from .stereo import MotionStereo
-        self.name = "anchored"
+        self.name = "anchored" if mono == "metric3d-vit-s-fast" else f"anchored-{mono.split('-')[0]}"
         self.mono = MonoSource(mono)
         # measured depth only (no hole filling: interpolated pixels would just echo their neighbours);
         # no sky mask: mono's already zeroes the sky, and stereo is only used where mono has depth

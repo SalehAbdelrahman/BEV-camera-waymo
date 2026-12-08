@@ -1,6 +1,6 @@
 """Live reconstruction: depth source -> pixel-aligned surfels -> rolling world window.
 
-    src = make_source("metric3d-vit-s-fast", ds)     # or "dav2-small", "metric3d-vit-s", "lidar"
+    src = make_source("metric3d-vit-s-fast", ds)     # or "anchored", "anchored-da3", "mvs", "da3-metric", "lidar", ...
     rec = Reconstructor(src)
     for f in player.stream():
         g = rec.step(f)                               # Gaussians for the current window (world)
@@ -101,9 +101,9 @@ class MonoSource:
 def make_source(name: str, ds=None, **kw):
     if name == "lidar":
         return LidarSource(ds)
-    if name == "anchored":
+    if name in ("anchored", "anchored-da3"):
         from .anchor import AnchoredSource
-        return AnchoredSource(**kw)
+        return AnchoredSource(**({"mono": "da3-metric"} | kw if name == "anchored-da3" else kw))
     if name == "mvs":
         from .stereo import MotionStereo
         return MotionStereo(**kw)
