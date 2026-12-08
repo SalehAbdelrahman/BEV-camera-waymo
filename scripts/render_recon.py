@@ -9,6 +9,7 @@ Videos are H.264 when imageio-ffmpeg is installed (see wlr/video.py), otherwise 
          out/recon_compare_<seg>_<view>.mp4 side by side (--compare-size per tile) + _sheet.jpg
          out/recon_timing_<seg>_<view>.md
     python scripts/render_recon.py --cameras FRONT FRONT_LEFT FRONT_RIGHT   # front 3 only (tag _front3)
+    python scripts/render_recon.py --sources 3dgs-base anchored   # trained offline 3DGS beside a live source
 
 Every frame is processed (no drops) so the sources are comparable; the timing table says how
 fast each would run live.
@@ -27,6 +28,23 @@ from wlr.recon import Reconstructor, make_source
 from wlr.ego import wheel_angle, with_ego
 from wlr.render import intrinsics, look_at, render, view_points
 from wlr.video import VideoWriter, outlined_text
+
+
+class TrainedSplat:
+    """Source "3dgs-<name>": the offline per-scene model out/splat/<tag>/<name>/model.pt (wlr.splat),
+    the same static Gaussians every frame (no per-frame depth or build)."""
+
+    class source:
+        camera_only = True
+
+    def __init__(self, ds, name):
+        from wlr.splat import SplatModel
+        tag = os.path.basename(ds.root.rstrip("/")).split("_")[0][:6]
+        self.g = SplatModel.load(os.path.join("out/splat", tag, name, "model.pt")).gaussians()
+        self.timing = {"depth_ms": 0.0, "build_ms": 0.0, "n_gaussians": len(self.g["means"])}
+
+    def step(self, f):
+        return self.g
 
 
 def label(img, text):
@@ -64,8 +82,9 @@ def main():
         seg_tag += "_" + "-".join(c.lower() for c in a.cameras)
     view_tag = a.view.replace(" ", "-")
 
-    recs = {s: Reconstructor(make_source(s, ds), SplatStyle(), window=a.window, max_range=a.max_range,
-                             mask_dynamic=not a.no_dynamic_mask) for s in a.sources}
+    recs = {s: (TrainedSplat(ds, s[5:]) if s.startswith("3dgs-") else
+                Reconstructor(make_source(s, ds), SplatStyle(), window=a.window, max_range=a.max_range,
+                              mask_dynamic=not a.no_dynamic_mask)) for s in a.sources}
     os.makedirs(a.out_dir, exist_ok=True)
     writers = {s: VideoWriter(os.path.join(a.out_dir, f"recon_{s}_{seg_tag}_{view_tag}.mp4"), W, H, crf=a.crf)
                for s in a.sources}

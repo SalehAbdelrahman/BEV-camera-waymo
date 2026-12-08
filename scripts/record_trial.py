@@ -12,6 +12,7 @@
        anchored/              camera-only, Metric3D scaled + corrected per camera by MVS
        dav2-small/            camera-only, Depth Anything V2 Small
        metric3d-vit-s-fast/   camera-only, Metric3D v2 ViT-S (live preset)
+       3dgs-<name>/           offline per-scene 3DGS (scripts/train_splat.py), if listed in --sources
        timing/                per-run timing tables
        trial.md               commit, settings, encoder, timings, file list
        run.log                full render output

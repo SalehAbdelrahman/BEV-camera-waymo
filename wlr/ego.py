@@ -349,6 +349,10 @@ def ego_gaussians(T_vehicle_to_world: np.ndarray, path: str | None = None, spaci
 
 def with_ego(g: dict, T_vehicle_to_world: np.ndarray, path: str | None = None, wheel_rad: float = 0.0) -> dict:
     e = ego_gaussians(T_vehicle_to_world, path, device=g["means"].device, wheel_rad=wheel_rad)
+    if g["colors"].ndim == 3:       # spherical-harmonic colours (offline 3DGS): RGB -> DC term
+        sh = torch.zeros((len(e["colors"]),) + g["colors"].shape[1:], device=g["means"].device)
+        sh[:, 0] = (e["colors"] - 0.5) / 0.28209479177387814
+        e = {**e, "colors": sh}
     return {k: torch.cat([g[k], e[k]]) for k in e}
 
 

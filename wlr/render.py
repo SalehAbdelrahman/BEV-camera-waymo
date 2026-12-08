@@ -45,7 +45,8 @@ def render(g: dict, T_cam_to_world: np.ndarray, K: np.ndarray, width: int, heigh
     return_depth (expected z-depth in metres, float32 HxW; alpha HxW).
 
     antialiased=True uses gsplat's Mip-Splatting-style opacity compensation, so splats that
-    shrink below a pixel fade instead of flickering (the main source of distant 'sparkle')."""
+    shrink below a pixel fade instead of flickering (the main source of distant 'sparkle').
+    colors: [N,3] RGB, or [N,K,3] spherical-harmonic coefficients (the offline 3DGS)."""
     from gsplat import rasterization
 
     if len(g["means"]) == 0:      # gsplat divides by zero (SIGFPE, kills the process) on an empty set
@@ -61,7 +62,8 @@ def render(g: dict, T_cam_to_world: np.ndarray, K: np.ndarray, width: int, heigh
     # Composite the background ourselves: gsplat 1.5.3 asserts the wrong `backgrounds` shape in
     # its default packed mode.
     out, alpha, _ = rasterization(g["means"], g["quats"], g["scales"], g["opacities"], g["colors"],
-                                  viewmat, Kt, width, height, far_plane=500.0,
+                                  viewmat, Kt, width, height, far_plane=1000.0,
+                                  sh_degree=int(g["colors"].shape[1] ** 0.5) - 1 if g["colors"].ndim == 3 else None,
                                   rasterize_mode="antialiased" if antialiased else "classic",
                                   render_mode="RGB+ED" if return_depth else "RGB")
     img = out[0, ..., :3] + (1 - alpha[0]) * bg
