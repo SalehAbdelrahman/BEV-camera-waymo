@@ -25,6 +25,9 @@ Per camera and frame (GPU, batched over depth planes):
      (a source that sees the whole sweep picks a plane more than `consistency` away from the
      joint winner; with a single source the cost threshold is stricter instead). With sgm=False
      every pixel takes every test, textureless ones are rejected.
+  7. Hole filling (fill_gap > 0): rejected pixels between measured ones on the same surface get
+     inverse depth interpolated from them along rows and columns (wlr.densify.fill_holes); open
+     regions (sky, image borders, depth edges) are never bridged. self.filled marks them.
 
 Rolling shutter: Waymo's cameras read out COLUMNS right to left over ~44 ms. For the side
 cameras that is along the direction of travel, so at 6 m/s the camera centre moves ~0.26 m
@@ -211,11 +214,12 @@ class MotionStereo:
                  uniqueness: float = 0.9, min_texture: float = 0.01, min_sweep: float = 12.0,
                  consistency: int = 2, single_max_cost: float = 0.2, rolling_shutter: bool = True,
                  speckle_size: int = 100, speckle_diff: int = 16, sgm: bool = True, p1: float = 0.2,
-                 p2: float = 2.0, flat_cost: float = 0.0, compile_: bool = True,
+                 p2: float = 2.0, flat_cost: float = 0.0, fill_gap: int = 16, fill_same_surface: float = 0.1,
+                 compile_: bool = True,
                  sky_mask: bool = True, device: str = "cuda"):
         """scale: working resolution relative to the loaded images (0.5 of 1/2-res = 1/4 full res).
         stride: Gaussian subsampling of the working grid (2 -> 1/8 full res like the other sources)."""
-        self.name = "stereo"
+        self.name = "mvs"
         self.scale, self.stride, self.device = scale, stride, device
         self.n_planes, self.d_min, self.d_max, self.win = n_planes, d_min, d_max, win
         self.n_src, self.min_baseline, self.max_baseline, self.max_gap = n_src, min_baseline, max_baseline, max_gap
@@ -224,6 +228,7 @@ class MotionStereo:
         self.rolling_shutter = rolling_shutter
         self.speckle_size, self.speckle_diff = speckle_size, speckle_diff
         self.sgm, self.p1, self.p2, self.flat_cost = sgm, p1, p2, flat_cost
+        self.fill_gap, self.fill_same_surface = fill_gap, fill_same_surface
         _kernels(compile_)
         self.hist = {}                     # camera -> deque of (frame index, gray, K, T)
         self.last_index = None
@@ -401,6 +406,17 @@ class MotionStereo:
             depths.append(self._no_depth(g.shape) if m is None else self._decide(m, next(aggs)))
             reasons.append(self.last_reason)
         del matches, have, aggs
+        measured = [d > 0 for d in depths]
+        if self.fill_gap:
+            # holes left after matching: interpolate from the nearest measured pixels on the same
+            # surface (wlr.densify.fill_holes); before the sky mask, which clears the sky again
+            from .densify import fill_holes
+            Hm, Wm = max(d.shape[0] for d in depths), max(d.shape[1] for d in depths)
+            pad = torch.zeros((len(depths), Hm, Wm), device=self.device)   # one batched call; the zero
+            for b, d in enumerate(depths):                                # padding is an open border,
+                pad[b, :d.shape[0], :d.shape[1]] = d                      # never filled from
+            pad = fill_holes(pad, self.fill_gap, self.fill_same_surface)
+            depths = [pad[b, :d.shape[0], :d.shape[1]] for b, d in enumerate(depths)]
         torch.cuda.synchronize()
         t1 = time.perf_counter()
         sky_all = None
@@ -413,6 +429,7 @@ class MotionStereo:
             depths = [torch.where(s, torch.zeros_like(d), d) for d, s in zip(depths, sky_all)]
             reasons = [torch.where(s, torch.full_like(r, REASONS.index("sky")), r) for r, s in zip(reasons, sky_all)]
         self.reasons = {cv.name: r for cv, r in zip(cams, reasons)}     # per-pixel rejection reason (REASONS)
+        self.filled = {cv.name: (d > 0) & ~m for cv, d, m in zip(cams, depths, measured)}   # interpolated pixels
         for cv, g, K in zip(cams, grays, Ks):
             q = self.hist.setdefault(cv.name, deque(maxlen=self.max_gap))
             q.append((f.index, g, K, cv.T_cam_to_world, _rs(cv)))

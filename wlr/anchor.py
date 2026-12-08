@@ -114,8 +114,9 @@ class AnchoredSource:
         from .stereo import MotionStereo
         self.name = "anchored"
         self.mono = MonoSource(mono)
-        self.stereo = MotionStereo(sky_mask=False)   # mono's sky mask already zeroes the sky; stereo is only
-                                                      # used where mono has depth
+        # measured depth only (no hole filling: interpolated pixels would just echo their neighbours);
+        # no sky mask: mono's already zeroes the sky, and stereo is only used where mono has depth
+        self.stereo = MotionStereo(sky_mask=False, fill_gap=0)
         self.anchor = StereoAnchor(fill=fill, **anchor_kw)
         self.stride = self.mono.stride
         self.last_index = None

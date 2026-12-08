@@ -8,8 +8,8 @@
 -> out/trials/<YYYY-MM-DD_HHMM>_<name>/
        compare/               side-by-side video + contact sheet per segment/view (all sources)
        lidar/                 lidar-only reference video per segment/view
-       stereo/                camera-only, motion stereo
-       anchored/              camera-only, Metric3D scaled + corrected per camera by stereo
+       mvs/                   camera-only, multi-view stereo (each camera vs its own earlier frames)
+       anchored/              camera-only, Metric3D scaled + corrected per camera by MVS
        dav2-small/            camera-only, Depth Anything V2 Small
        metric3d-vit-s-fast/   camera-only, Metric3D v2 ViT-S (live preset)
        timing/                per-run timing tables
@@ -34,7 +34,7 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SEGMENTS = {"A": "data/10526338824408452410_5714_660_5734_660",
             "B": "data/10017090168044687777_6380_000_6400_000"}
-SOURCES = ["lidar", "stereo", "anchored", "metric3d-vit-s-fast", "dav2-small"]
+SOURCES = ["lidar", "mvs", "anchored", "metric3d-vit-s-fast", "dav2-small"]
 
 
 def git(*args) -> str:

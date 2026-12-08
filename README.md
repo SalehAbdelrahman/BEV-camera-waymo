@@ -21,7 +21,7 @@ Lidar is used **only for evaluation**.
 | 1. Extractor + calibration check | done |
 | 2. Segment player + viser viewer | done |
 | 3. Live mono-depth → Gaussians | done (dav2-small and metric3d-vit-s-fast, pluggable) |
-| 4. Motion-stereo baseline | done (`stereo` source; side cameras 2–4× more accurate than Metric3D where it returns depth) |
+| 4. Multi-view stereo (MVS) baseline | done (`mvs` source; side cameras 2–4× more accurate than Metric3D where it returns depth) |
 | 5. Offline per-scene 3DGS | in progress (step 1 done: `anchored` source, Metric3D scaled per camera to stereo) |
 | 6. Evaluation (depth vs lidar, PSNR, Hz) | |
 
@@ -297,9 +297,9 @@ Known artefact: thin sky-coloured slivers at kerb and roof edges now persist unt
 - **Overcast sky** on segment B is sometimes missed by the sky mask, leaving white sheets with dav2-small.
 - **Earlier renders kept for comparison:** `out/recon_*_105263_*_v1.*` were made before the faster sky mask; they look the same. The very first render, before the sky and edge fixes, was overwritten.
 
-## Motion stereo (milestone 4)
+## Multi-view stereo, MVS (milestone 4)
 
-[wlr/stereo.py](wlr/stereo.py) `MotionStereo` is a classical, deterministic camera-only depth source. Each camera is matched against its own previous frames, using the vehicle poses for the baseline. It is selected as source `stereo` in the viewer, `render_recon` and `record_trial`.
+[wlr/stereo.py](wlr/stereo.py) `MotionStereo` is a classical, deterministic camera-only depth source. Each camera is matched against its own previous frames, using the vehicle poses for the baseline. It is selected as source `mvs` in the viewer, `render_recon` and `record_trial`. It is multi-view stereo (MVS): one camera matched against its own two earlier frames (also called motion stereo), not a simultaneous two-camera rig. The code and older trial folders still say "stereo" (`wlr/stereo.py`, `out/trials/*/stereo/`).
 
 **How it works:**
 - **Earlier frames:** up to 2 previous frames of the same camera whose centre moved 0.3–2.0 m. When the car stops there's no baseline, so no depth.
@@ -307,6 +307,7 @@ Known artefact: thin sky-coloured slivers at kerb and roof edges now persist unt
 - **Semi-global matching (SGM, default):** the cost volume is aggregated along 4 paths (left↔right, up↔down) with penalties P1 = 0.2 for a one-plane step and P2 = 2.0 for a larger jump. Textureless pixels get a flat cost, so they vote for nothing and the paths carry depth in from textured neighbours. All five cameras run through one batched scan, replayed as a CUDA graph with no per-path data reshuffling: ~40 ms for 5 cameras.
 - **Picking a depth:** winner-take-all on the aggregated cost, then a parabola fit between neighbouring depths.
 - **Rejected pixels:** ambiguous matches; too little parallax (the front camera's centre, where motion is along the optical axis); sky; small isolated speckles. Textured pixels must also match well on their own (raw cost ≤ 0.55) and agree between the two earlier frames (within 2 depths). `sgm=False` gives the old local matcher, which also rejects textureless patches.
+- **Hole filling (default):** rejected pixels lying between measured ones on the same surface get inverse depth interpolated from the nearest measured pixel on each side, along rows, then columns, then rows (`wlr.densify.fill_holes`, gaps up to 16 px). Inverse depth is linear on a plane, so filled pixels lie on the surface. "Same surface" is slope-aware: the far side must land within 10% of the near side extended along its local gradient, so sloped road and walls fill while depth edges don't. Sky, image borders and depth edges are never bridged. `MotionStereo.filled` marks the interpolated pixels; the anchored source uses measured depth only (`fill_gap=0`).
 
 **Rolling shutter.** Waymo's cameras read out *columns* over 44 ms: right to left on segment A, left to right on B. For the side cameras that is along the direction of travel, so at 6 m/s the camera centre moves ~0.26 m across one image, against a ~0.6 m baseline. Without correction, the left and right side cameras had opposite depth biases (−3.5% / +2.6%).
 
@@ -373,6 +374,21 @@ Median AbsRel improvements from the correction:
 | **SGM P1 0.2, P2 2.0 (default)** | **67.2%** | **0.030** | **8.5%** | **280** |
 
 Coverage of lidar pixels rises 51% → 67% at the same accuracy, and outliers drop. Over all pixels (`scripts/stereo_coverage.py`, segment A), valid depth goes 41% → 57%, "textureless" rejections 12% → 0%, and Gaussians per frame 72k → 107k. What remains is mostly sky (14%), the stop at the start of the segment (no baseline, 9%), and textured pixels where the two earlier frames disagree (7%: tree edges, kerbs). In the chase trial (`out/trials/2026-12-08_0155_sgm`, segment A) stereo now fills road, lawns and sidewalks and runs at 2.6 Hz end to end (285 ms depth). SGM costs +47 ms per frame after batching all cameras into one CUDA-graph scan (it was +165 ms camera by camera, and most of that was rearranging data, not the scan).
+
+**Hole filling** (same evaluation, on top of SGM):
+
+| fill | coverage | median AbsRel | outliers |
+|---|---|---|---|
+| none | 67.2% | 0.030 | 8.5% |
+| 8 px gaps | 72.7% | 0.030 | 8.8% |
+| **16 px gaps, 10% (default)** | **76.0%** | **0.030** | **9.0%** |
+| 32 px gaps | 78.6% | 0.031 | 9.3% |
+| 16 px, 5% | 74.2% | 0.030 | 8.8% |
+| 16 px, 20% | 77.4% | 0.031 | 9.3% |
+
+By difference from the no-fill run, ~13% of the newly filled pixels are outliers (the measured ones: 8.5%). Batched over all cameras it costs ~9 ms per frame: MVS runs at 2.6 Hz end to end (`out/trials/2026-12-08_0212_mvs-fill`).
+
+**The remaining pale-blue specks are holes, not sky.** Rendering the same frame with a magenta background turns every one of them magenta (`out/background_check_105263.jpg`), for MVS and for Metric3D alike: they are places where the map has no Gaussians and the light-blue render background shows through, mostly kerb lines, shadow edges, lawns and the gaps between trees.
 
 **Rejected tuning** (`scripts/eval_stereo.py` variants):
 - fp16 cost volumes: no faster, and lost coverage.

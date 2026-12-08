@@ -27,10 +27,15 @@ def sparse_to_grid(uv: np.ndarray, depth: np.ndarray, h: int, w: int, scale: flo
     return g
 
 
-def interp_inverse_depth(invd: torch.Tensor, max_gap: int, same_surface: float, dim: int):
+def interp_inverse_depth(invd: torch.Tensor, max_gap: int, same_surface: float, dim: int,
+                         slope: bool = False):
     """Fill zeros of an inverse-depth tensor [B,H,W] by linear interpolation along `dim`
     (1 = columns/vertical, 2 = rows/horizontal), between the nearest valid samples before and
-    after, if they are <= max_gap apart and their depths differ by < `same_surface` (relative)."""
+    after, if they are <= max_gap apart and their depths differ by < `same_surface` (relative).
+    slope: compare the far sample with the near one extended along the local gradient (the step
+    from each sample's outer neighbour, averaged) instead of with the near one itself, so a
+    sloped surface (road, a wall seen at an angle) passes at any gap length while a depth edge
+    still fails."""
     n = invd.shape[dim]
     valid = invd > 0
     shape = [1, 1, 1]
@@ -41,7 +46,20 @@ def interp_inverse_depth(invd: torch.Tensor, max_gap: int, same_surface: float, 
     ok = ~valid & (prev >= 0) & (nxt < n) & (nxt - prev <= max_gap)
     pv = torch.gather(invd, dim, prev.clamp(0, n - 1))
     nv = torch.gather(invd, dim, nxt.clamp(0, n - 1))
-    ok &= (pv - nv).abs() <= same_surface * torch.maximum(pv, nv)
+    if slope:
+        def outer(pos, step):                               # value one sample further out, 0 if none
+            q = (pos + step).clamp(0, n - 1)
+            val = torch.gather(invd, dim, q)
+            return torch.where((pos + step >= 0) & (pos + step < n), val, torch.zeros_like(val))
+        po, no = outer(prev, -1), outer(nxt, 1)
+        sp = torch.where(po > 0, pv - po, torch.zeros_like(pv))         # gradient entering the gap
+        sn = torch.where(no > 0, no - nv, torch.zeros_like(nv))         # gradient leaving it
+        cnt = (po > 0).float() + (no > 0).float()
+        g = (sp + sn) / cnt.clamp_min(1)
+        pred = pv + g * (nxt - prev).float()
+        ok &= (pred - nv).abs() <= same_surface * torch.maximum(pv, nv)
+    else:
+        ok &= (pv - nv).abs() <= same_surface * torch.maximum(pv, nv)
     t = (idx - prev).float() / (nxt - prev).clamp_min(1).float()
     return torch.where(ok, (1 - t) * pv + t * nv, invd)
 
@@ -62,6 +80,23 @@ def complete_depth(sparse, max_vgap: int = 31, max_hgap: int = 6, same_surface: 
     invd = interp_inverse_depth(invd, max_hgap, same_surface, dim=2)   # along rings
     invd = interp_inverse_depth(invd, max_vgap, same_surface, dim=1)   # between rings
     invd = interp_inverse_depth(invd, max_hgap, same_surface, dim=2)   # leftovers
+    out = torch.where(invd > 0, 1.0 / invd.clamp_min(1e-6), torch.zeros_like(invd))
+    return out[0] if squeeze else out
+
+
+@torch.no_grad()
+def fill_holes(depth: torch.Tensor, max_gap: int, same_surface: float) -> torch.Tensor:
+    """Fill gaps in a dense-but-holey depth map [H,W] or [B,H,W] (e.g. multi-view stereo) from the
+    nearest valid pixels on either side: inverse depth is interpolated along rows, then columns,
+    then rows again, between neighbours <= max_gap px apart that lie on one surface (the far one
+    within same_surface, relative, of the near one extended along its local gradient). On a
+    plane this is exact; a depth edge or an open border (sky, image edge) is never
+    bridged, so nothing is extrapolated."""
+    squeeze = depth.dim() == 2
+    d = depth[None] if squeeze else depth
+    invd = torch.where(d > 0, 1.0 / d.clamp_min(1e-3), torch.zeros_like(d))
+    for dim in (2, 1, 2):
+        invd = interp_inverse_depth(invd, max_gap, same_surface, dim=dim, slope=True)
     out = torch.where(invd > 0, 1.0 / invd.clamp_min(1e-6), torch.zeros_like(invd))
     return out[0] if squeeze else out
 

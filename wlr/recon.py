@@ -104,7 +104,7 @@ def make_source(name: str, ds=None, **kw):
     if name == "anchored":
         from .anchor import AnchoredSource
         return AnchoredSource(**kw)
-    if name == "stereo":
+    if name == "mvs":
         from .stereo import MotionStereo
         return MotionStereo(**kw)
     return MonoSource(name, **kw)
