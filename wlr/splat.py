@@ -16,6 +16,9 @@ Pixels that cannot be explained by a static scene are left out of the photometri
   sky     SegFormer mask; the loss there pushes rendered opacity to 0 instead
   moving  projected 3D boxes of labelled objects faster than 0.5 m/s (Waymo labels stand in for
           a detector, as in the live path's moving_mask)
+Each step composites the render over a random background colour, so the model can't use a
+fixed background to stand in for missing opacity (trained over black, 10% of static pixels
+stayed partly transparent and scored 4 dB lower over grey).
 Each camera gets a learned 3x4 colour transform (exposure / white balance differ per camera);
 it is per camera, not per image, so it applies unchanged to held-out frames.
 
@@ -269,6 +272,7 @@ class TrainConfig:
     opacity_reg: float = 0.01        # MCMC regularisers
     scale_reg: float = 0.01
     rolling_shutter: bool = False
+    random_bg: bool = True
     lr_means: float = 1.6e-4         # times scene scale, decays x0.01
     noise_lr: float = 5e5            # MCMC position noise, divided by scene scale^2
     log_every: int = 500
@@ -330,8 +334,12 @@ def train(ds, data: SceneData, cfg: TrainConfig = TrainConfig(), log=print) -> S
         gt = images[j].float() / 255
         h, w = gt.shape[:2]
         cv.image = gt                                   # render() reads the size from it
+        # random background each step: partly transparent surfaces can't lean on a fixed (black)
+        # background, so the model is opaque wherever the photo has content and renders correctly
+        # over any background (scored on grey, chase videos on light blue)
         rgb, depth, alpha, info = model.render(cv, sh_degree=min(it // 1000, cfg.sh_degree),
-                                               rolling_shutter=cfg.rolling_shutter)
+                                               rolling_shutter=cfg.rolling_shutter,
+                                               background=torch.rand(3, device=dev) if cfg.random_bg else None)
         cv.image = None
         # sky (from the prior grid, upsampled nearest) and moving objects are not photometric targets
         sk = sky[j, :math.ceil(h / ps), :math.ceil(w / ps)].repeat_interleave(ps, 0).repeat_interleave(ps, 1)[:h, :w]

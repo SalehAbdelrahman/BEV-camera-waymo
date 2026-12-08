@@ -128,7 +128,7 @@ def eval_splat(ds, data, name):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--segment", default="A")
-    ap.add_argument("--sources", nargs="+", default=["lidar", "mvs", "anchored", "metric3d-vit-s-fast", "dav2-small"])
+    ap.add_argument("--sources", nargs="*", default=["lidar", "mvs", "anchored", "metric3d-vit-s-fast", "dav2-small"])
     ap.add_argument("--splat", nargs="*", default=["base"], help="trained model names under out/splat/<tag>/")
     a = ap.parse_args()
     ds = SegmentDataset(SEGS.get(a.segment, a.segment), downscale=2)

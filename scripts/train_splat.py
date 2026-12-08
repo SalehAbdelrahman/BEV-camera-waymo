@@ -27,7 +27,8 @@ SEGS = {"A": "data/10526338824408452410_5714_660_5734_660",
 
 @torch.no_grad()
 def score(ds, data, model, rolling_shutter, out_dir, log=print):
-    """Held-out views: PSNR/SSIM on static non-sky pixels, depth vs lidar, render time."""
+    """Held-out views over a grey background (as eval_final): PSNR/SSIM on static non-sky pixels,
+    depth vs lidar, render time."""
     rows, pairs, covs, tiles, ms = [], [], [], [], []
     for i in data.test:
         f = ds.frame(i)
@@ -38,7 +39,7 @@ def score(ds, data, model, rolling_shutter, out_dir, log=print):
             gt = torch.as_tensor(cv.image, device="cuda").float() / 255
             torch.cuda.synchronize()
             t0 = time.perf_counter()
-            rgb, depth, alpha, _ = model.render(cv, rolling_shutter=rolling_shutter)
+            rgb, depth, alpha, _ = model.render(cv, rolling_shutter=rolling_shutter, background=(0.5, 0.5, 0.5))
             torch.cuda.synchronize()
             ms.append((time.perf_counter() - t0) * 1000)
             s = image_scores(rgb, gt, keep_mask(f, cv, sky))
@@ -70,7 +71,9 @@ def main():
     ap.add_argument("--rs", action="store_true", help="rolling-shutter projection (3DGUT)")
     ap.add_argument("--eval-only", action="store_true")
     for fl in fields(TrainConfig):
-        if fl.name != "rolling_shutter":
+        if fl.name == "random_bg":
+            ap.add_argument("--black-bg", action="store_true", help="train over black (old behaviour)")
+        elif fl.name != "rolling_shutter":
             ap.add_argument("--" + fl.name.replace("_", "-"), type=type(fl.default), default=fl.default)
     a = ap.parse_args()
     ds = SegmentDataset(SEGS.get(a.segment, a.segment), downscale=2)
@@ -89,8 +92,8 @@ def main():
         model = SplatModel.load(os.path.join(out, "model.pt"))
         cfg = json.load(open(os.path.join(out, "test.json")))["config"]
     else:
-        cfg = TrainConfig(**{fl.name: getattr(a, fl.name) for fl in fields(TrainConfig) if fl.name != "rolling_shutter"},
-                          rolling_shutter=a.rs)
+        cfg = TrainConfig(**{fl.name: getattr(a, fl.name) for fl in fields(TrainConfig) if fl.name not in ("rolling_shutter", "random_bg")},
+                          rolling_shutter=a.rs, random_bg=not a.black_bg)
         log(f"config {cfg}")
         model = train(ds, data, cfg, log=log)
         torch.save(model.state_dict(), os.path.join(out, "model.pt"))
